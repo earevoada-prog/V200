@@ -1629,11 +1629,18 @@ class WhatsAppBotManager extends EventEmitter {
     }
 
     if (!mediaMessageContainer && !socialUrlToDownload) {
+      const p = config.prefix || '!';
+      const missingMediaMsg =
+        matchedCmd === 'sticker_audio'
+          ? `Para fazer figurinha com som, envie ou mencione um vídeo, ou mande ${p}${config.cmdStickerAudio} com um link do Instagram, X (Twitter) ou TikTok.`
+          : matchedCmd === 'audio_only'
+            ? `Para extrair o áudio, envie ou mencione um vídeo, ou mande ${p}${config.cmdAudioOnly} com um link do Instagram, X (Twitter) ou TikTok.`
+            : `Para fazer figurinha, envie ou mencione uma foto, GIF ou vídeo com ${p}${config.cmdStickerOnly}.`;
       void sock
         .sendMessage(jid, { react: { text: '❌', key: msg.key } })
         .then((r) => this.rememberBotMessage(r?.key.id))
         .catch(() => {});
-      await this.sendTextWithRetry(sock, jid, 'Não foi possível.', msg);
+      await this.sendTextWithRetry(sock, jid, missingMediaMsg, msg);
       return;
     }
 
@@ -2050,7 +2057,7 @@ class WhatsAppBotManager extends EventEmitter {
       } else if (mediaType === 'image') {
         if (matchedCmd === 'sticker_audio' && config.strictAudioProtection) {
           throw new Error(
-            `O comando ${config.prefix}${config.cmdStickerAudio} precisa de um vídeo com som (ou link do TikTok/Instagram/X). Para foto ou GIF sem áudio, use ${config.prefix}${config.cmdStickerOnly}.`,
+            `Para fazer figurinha com som, mencione um vídeo ou envie um link do Instagram, X (Twitter) ou TikTok. Para foto ou GIF sem áudio, use ${config.prefix}${config.cmdStickerOnly}.`,
           );
         }
 
@@ -2247,7 +2254,7 @@ class WhatsAppBotManager extends EventEmitter {
         const errReply = await withTimeout(
           sock.sendMessage(
             jid,
-            { text: 'Não foi possível.' },
+            { text: friendlyMsg || 'Não foi possível.' },
             { quoted: msg },
           ),
           15_000,
