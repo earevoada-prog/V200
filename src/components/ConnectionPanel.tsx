@@ -583,7 +583,7 @@ export function ConnectionPanel({
                 <strong className="font-mono text-slate-900 tabular-nums">
                   {botState.queue?.totalCount ?? 0}/{botState.queue?.maxSize ?? 30}
                 </strong>{' '}
-                (até 4 em paralelo · máx. 6 por pessoa).
+                (até 6 em paralelo · máx. 6 por pessoa).
               </p>
             </div>
           </div>

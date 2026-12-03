@@ -72,11 +72,11 @@ const WA_SOCKET_HTTPS_AGENT = new https.Agent({
 });
 const MAX_QUEUE_SIZE = 30;
 const MAX_PER_USER_QUEUE = 6;
-const MAX_CONCURRENT_WORKERS = 4;
-const MEDIA_DOWNLOAD_TIMEOUT_MS = 16_000;
+const MAX_CONCURRENT_WORKERS = 6;
+const MEDIA_DOWNLOAD_TIMEOUT_MS = 8_500;
 const WORKER_JOB_TIMEOUT_MS = 120_000;
 const SEND_MESSAGE_TIMEOUT_MS = 30_000;
-const MEDIA_PREPARE_TIMEOUT_MS = 50_000;
+const MEDIA_PREPARE_TIMEOUT_MS = 45_000;
 const MAX_WA_MEDIA_BYTES = 60 * 1024 * 1024;
 
 function withTimeout<T>(promise: Promise<T>, ms: number, errorMessage: string): Promise<T> {
@@ -348,6 +348,8 @@ class WhatsAppBotManager extends EventEmitter {
   private activeControllers = new Map<string, AbortController>();
   private mediaConnRefreshInFlight = new WeakMap<WASocket, Promise<MediaConnInfo>>();
   private recoveryTriggeredForSock = new WeakSet<WASocket>();
+  private preferredUploadHost: string | null = null;
+  private preferMmgDownloadUntil = 0;
 
   getQueueStatus(): BotQueueStatus {
     const items: QueueItemSummary[] = [];
@@ -1199,6 +1201,8 @@ class WhatsAppBotManager extends EventEmitter {
           this.startHealthWatchdog(sock, myGen);
           this.emitUpdate();
           this.drainWaitingQueue(sock, myGen);
+          // Pre-warm media_conn so the very first sticker upload starts without an extra IQ round-trip
+          void this.getMediaConnSafe(sock, false).catch(() => undefined);
           // Flush latest auth creds to disk before notifying UI backup sync
           void this.queueSaveCreds(myGen, () => saveCreds()).then(() => {
             if (myGen === this.generation && !this.isIntentionalClose && this.status === 'connected') {
@@ -2466,7 +2470,8 @@ class WhatsAppBotManager extends EventEmitter {
     let lastErr: unknown;
     let lastStatus = 0;
 
-    const baseTimeoutMs = expectedBytes > 12 * 1024 * 1024 ? 26_000 : MEDIA_DOWNLOAD_TIMEOUT_MS;
+    const baseTimeoutMs = expectedBytes > 12 * 1024 * 1024 ? 18_000 : MEDIA_DOWNLOAD_TIMEOUT_MS;
+    const preferMmg = Date.now() < this.preferMmgDownloadUntil;
 
     for (let attempt = 0; attempt < 3; attempt++) {
       if (signal?.aborted) {
@@ -2474,10 +2479,11 @@ class WhatsAppBotManager extends EventEmitter {
       }
       let timeoutHandle: NodeJS.Timeout | null = null;
       let onAbort: (() => void) | null = null;
+      const useMmgHost = preferMmg ? attempt === 0 || attempt >= 2 : attempt >= 1;
       try {
-        // Fail over to default mmg.whatsapp.net immediately on attempt 1+ instead of repeating a stalled regional CDN host
-        const downloadOpts = attempt >= 1 ? { host: 'mmg.whatsapp.net' } : {};
-        const attemptTimeoutMs = baseTimeoutMs + attempt * 3_000;
+        // Fail over fast between regional CDN host and mmg.whatsapp.net; remember mmg if regional CDN stalls
+        const downloadOpts = useMmgHost ? { host: 'mmg.whatsapp.net' } : {};
+        const attemptTimeoutMs = baseTimeoutMs + attempt * 3_500;
         const buf = (await Promise.race([
           downloadMediaMessage(currentMsg, 'buffer', downloadOpts, {
             logger,
@@ -2496,6 +2502,9 @@ class WhatsAppBotManager extends EventEmitter {
         ])) as Buffer;
 
         if (buf && buf.length > 0) {
+          if (!preferMmg && attempt >= 1 && useMmgHost) {
+            this.preferMmgDownloadUntil = Date.now() + 5 * 60_000;
+          }
           return buf;
         }
         throw new Error('Mídia recebida vazia.');
@@ -2740,17 +2749,19 @@ class WhatsAppBotManager extends EventEmitter {
     const encodedSha = encodeBase64EncodedStringForUpload(opts.fileEncSha256B64);
     let lastError: unknown = null;
 
-    // Fast path: upload directly over clean IPv4 keep-alive socket without Baileys looping dead hosts for 45s each
+    // Fast path: upload directly over clean IPv4 keep-alive socket, putting last fast host first
     for (let round = 0; round < 2; round++) {
-      const perHostTimeoutMs = round === 0 ? 5_500 : 9_000;
+      const perHostTimeoutMs = round === 0 ? 3_500 : 7_500;
       const wsOpen = (sock as { ws?: { isOpen?: boolean } }).ws?.isOpen;
       if (wsOpen === false) {
         throw new Error('Conexão do WhatsApp foi fechada durante o envio.');
       }
       try {
         let mediaConn = await this.getMediaConnSafe(sock, round > 0);
+        const preferredHost = round === 0 ? this.preferredUploadHost : null;
         const hostnames = Array.from(
           new Set([
+            ...(preferredHost ? [preferredHost] : []),
             ...mediaConn.hosts.slice(0, 4).map((h) => h.hostname),
             'mms.whatsapp.net',
           ].filter(Boolean)),
@@ -2769,6 +2780,7 @@ class WhatsAppBotManager extends EventEmitter {
               perHostTimeoutMs,
             );
             if (result) {
+              this.preferredUploadHost = hostname;
               return result;
             }
             if ((status === 401 || status === 403) && !authRefreshedInRound) {
@@ -2777,6 +2789,9 @@ class WhatsAppBotManager extends EventEmitter {
               idx = -1; // Retry from first host with fresh auth token
             }
           } catch (hostErr) {
+            if (this.preferredUploadHost === hostname) {
+              this.preferredUploadHost = null;
+            }
             lastError = hostErr;
           }
         }

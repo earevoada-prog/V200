@@ -795,14 +795,15 @@ async function downloadFromTwitter(
   addCandidate(`https://d.fixupx.com/${username}/status/${statusId}`, 'video', BOT_USER_AGENT);
 
   let lastDownloadError: Error | null = null;
-  for (const candidate of candidates) {
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const candidate = candidates[idx];
     throwIfAborted(signal);
     try {
       const downloaded = await downloadMediaBuffer(
         candidate.url,
         candidate.userAgent || USER_AGENT,
         { Referer: 'https://x.com/' },
-        { timeoutMs: 18000, retries: 1, signal },
+        { timeoutMs: 11000, retries: idx === candidates.length - 1 ? 1 : 0, signal },
       );
       const info = guessMediaInfo(downloaded.contentType, candidate.url, candidate.hint);
       return {
@@ -968,8 +969,8 @@ async function fetchInstagramFromMirror(
       'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
     },
     redirect: 'follow',
-    timeoutMs: 8500,
-    retries: 1,
+    timeoutMs: 6500,
+    retries: 0,
     signal,
   });
 
@@ -1081,21 +1082,23 @@ async function fetchInstagramFromEmbed(
           `https://www.instagram.com/p/${shortcode}/embed/`,
         ];
 
-  for (const embedUrl of candidates) {
-    throwIfAborted(signal);
+  const fetchSingleEmbed = async (
+    embedUrl: string,
+    raceSignal: AbortSignal,
+  ): Promise<{ mediaUrl: string; mediaHint: 'video' | 'image'; author?: string }> => {
     const resp = await fetchWithRetry(embedUrl, {
       headers: {
         'User-Agent': USER_AGENT,
         Accept: 'text/html,application/xhtml+xml',
         'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
       },
-      timeoutMs: 9000,
-      retries: 1,
-      signal,
+      timeoutMs: 7000,
+      retries: 0,
+      signal: raceSignal,
     });
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
-      continue;
+      throw new Error(`embed ${resp.status}`);
     }
     const html = await resp.text();
 
@@ -1130,6 +1133,15 @@ async function fetchInstagramFromEmbed(
         return { mediaUrl: decoded, mediaHint: 'image' };
       }
     }
+    throw new Error('embed no media');
+  };
+
+  try {
+    return await raceWithAbort(signal, (raceSignal) =>
+      candidates.slice(0, 2).map((u) => fetchSingleEmbed(u, raceSignal)),
+    );
+  } catch {
+    throwIfAborted(signal);
   }
 
   return null;
@@ -1199,7 +1211,7 @@ async function downloadFromInstagram(
           candidate.mediaUrl,
           candidate.userAgent || USER_AGENT,
           { Referer: 'https://www.instagram.com/' },
-          { timeoutMs: 18000, retries: 1, signal },
+          { timeoutMs: 12000, retries: 0, signal },
         );
       } catch (firstErr) {
         if (candidate.userAgent && candidate.userAgent !== USER_AGENT) {
@@ -1207,7 +1219,7 @@ async function downloadFromInstagram(
             candidate.mediaUrl,
             USER_AGENT,
             { Referer: 'https://www.instagram.com/' },
-            { timeoutMs: 18000, retries: 0, signal },
+            { timeoutMs: 12000, retries: 0, signal },
           );
         } else {
           throw firstErr;
@@ -1714,14 +1726,15 @@ async function downloadFromTikTok(
   const tryDownloadCandidates = async (
     candidates: TikTokCandidate[],
   ): Promise<DownloadedSocialMedia | null> => {
-    for (const candidate of candidates) {
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const candidate = candidates[idx];
       throwIfAborted(signal);
       try {
         const downloaded = await downloadMediaBuffer(
           candidate.url,
           candidate.userAgent || USER_AGENT,
           candidate.extraHeaders || {},
-          { timeoutMs: 18000, retries: 1, signal },
+          { timeoutMs: 11000, retries: idx === candidates.length - 1 ? 1 : 0, signal },
         );
         const info = guessMediaInfo(downloaded.contentType, candidate.url, candidate.hint);
         return {
@@ -1753,7 +1766,7 @@ async function downloadFromTikTok(
         candidate.url,
         candidate.userAgent || USER_AGENT,
         candidate.extraHeaders || {},
-        { timeoutMs: 15000, retries: 0, signal: raceSignal },
+        { timeoutMs: 10500, retries: 0, signal: raceSignal },
       );
       const info = guessMediaInfo(downloaded.contentType, candidate.url, candidate.hint);
       return {
@@ -1873,8 +1886,8 @@ async function downloadFromTikTok(
             'User-Agent': USER_AGENT,
           },
           body: params,
-          timeoutMs: 12000,
-          retries: 1,
+          timeoutMs: 8500,
+          retries: 0,
           signal,
         });
       }, signal);

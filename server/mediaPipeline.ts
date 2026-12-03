@@ -190,8 +190,11 @@ const IS_LOW_RESOURCE =
   os.totalmem() <= 1536 * 1024 * 1024 ||
   os.cpus().length <= 1;
 const MAX_FFMPEG_CONCURRENCY = IS_LOW_RESOURCE ? 1 : 2;
+const MAX_AUDIO_ONLY_CONCURRENCY = IS_LOW_RESOURCE ? 2 : 4;
 let activeFfmpegCount = 0;
 const ffmpegWaiters: Array<() => void> = [];
+let activeAudioCount = 0;
+const audioWaiters: Array<() => void> = [];
 
 function getFfmpegThreadArgs(): string[] {
   const cpuCount = os.cpus().length;
@@ -201,32 +204,65 @@ function getFfmpegThreadArgs(): string[] {
   return ['-threads', '0'];
 }
 
-async function withFfmpegSlot<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+async function withSemaphore<T>(
+  getCount: () => number,
+  setCount: (n: number) => void,
+  max: number,
+  waiters: Array<() => void>,
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
   throwIfAborted(signal);
-  if (activeFfmpegCount >= MAX_FFMPEG_CONCURRENCY) {
+  if (getCount() >= max) {
     await new Promise<void>((resolve, reject) => {
       const wake = () => {
         signal?.removeEventListener('abort', onAbort);
         resolve();
       };
       const onAbort = () => {
-        const idx = ffmpegWaiters.indexOf(wake);
-        if (idx !== -1) ffmpegWaiters.splice(idx, 1);
+        const idx = waiters.indexOf(wake);
+        if (idx !== -1) waiters.splice(idx, 1);
         reject(new Error('O processamento deste pedido demorou demais e foi cancelado para liberar a fila.'));
       };
       signal?.addEventListener('abort', onAbort, { once: true });
-      ffmpegWaiters.push(wake);
+      waiters.push(wake);
     });
   }
   throwIfAborted(signal);
-  activeFfmpegCount += 1;
+  setCount(getCount() + 1);
   try {
     return await fn();
   } finally {
-    activeFfmpegCount -= 1;
-    const next = ffmpegWaiters.shift();
+    setCount(getCount() - 1);
+    const next = waiters.shift();
     if (next) next();
   }
+}
+
+async function withFfmpegSlot<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  return withSemaphore(
+    () => activeFfmpegCount,
+    (n) => {
+      activeFfmpegCount = n;
+    },
+    MAX_FFMPEG_CONCURRENCY,
+    ffmpegWaiters,
+    fn,
+    signal,
+  );
+}
+
+async function withAudioSlot<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  return withSemaphore(
+    () => activeAudioCount,
+    (n) => {
+      activeAudioCount = n;
+    },
+    MAX_AUDIO_ONLY_CONCURRENCY,
+    audioWaiters,
+    fn,
+    signal,
+  );
 }
 
 interface WebpPass {
@@ -239,31 +275,32 @@ interface WebpPass {
 function selectWebpPasses(durationSec: number): WebpPass[] {
   if (durationSec <= 4.5) {
     return [
-      { fps: 12, size: 416, q: 34, level: 0 },
-      { fps: 10, size: 352, q: 22, level: 0 },
-      { fps: 8, size: 296, q: 15, level: 0 },
-      { fps: 6, size: 248, q: 10, level: 1 },
+      { fps: 11, size: 368, q: 28, level: 0 },
+      { fps: 9, size: 312, q: 19, level: 0 },
+      { fps: 7, size: 264, q: 13, level: 0 },
+      { fps: 6, size: 232, q: 9, level: 1 },
     ];
   }
   if (durationSec <= 7.5) {
     return [
-      { fps: 10, size: 368, q: 24, level: 0 },
-      { fps: 8, size: 320, q: 17, level: 0 },
-      { fps: 6, size: 272, q: 12, level: 0 },
-      { fps: 5, size: 240, q: 8, level: 1 },
+      { fps: 9, size: 336, q: 21, level: 0 },
+      { fps: 7, size: 288, q: 15, level: 0 },
+      { fps: 6, size: 248, q: 10, level: 0 },
+      { fps: 5, size: 220, q: 7, level: 1 },
     ];
   }
   return [
-    { fps: 8, size: 336, q: 18, level: 0 },
-    { fps: 7, size: 296, q: 13, level: 0 },
-    { fps: 6, size: 256, q: 10, level: 0 },
-    { fps: 5, size: 224, q: 7, level: 1 },
+    { fps: 8, size: 304, q: 16, level: 0 },
+    { fps: 7, size: 272, q: 12, level: 0 },
+    { fps: 6, size: 240, q: 9, level: 0 },
+    { fps: 5, size: 216, q: 6, level: 1 },
   ];
 }
 
 function buildVideoFilter(fps: number, size: number, cropSquare: boolean): string {
   if (cropSquare) {
-    return `fps=${fps},scale=${size}:${size}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${size}:${size},setsar=1,format=yuva420p`;
+    // Opaque square crop does not need an alpha plane, saving memory bandwidth and WebP encode time
+    return `fps=${fps},scale=${size}:${size}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${size}:${size},setsar=1,format=yuv420p`;
   }
   return `fps=${fps},scale=${size}:${size}:force_original_aspect_ratio=decrease:flags=fast_bilinear,setsar=1,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=yuva420p`;
 }
@@ -297,14 +334,17 @@ export async function imageToWebpSticker(
   try {
     await fs.promises.writeFile(inputPath, inputBuffer);
     const shouldZoomCrop = options.cropSquare !== false;
+    const normalizedExt = (ext || 'png').toLowerCase();
+    const isOpaqueFormat = normalizedExt === 'jpg' || normalizedExt === 'jpeg' || normalizedExt === 'bmp';
     const vf = shouldZoomCrop
-      ? 'scale=512:512:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=512:512,setsar=1,format=rgba'
+      ? `scale=512:512:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=512:512,setsar=1,format=${isOpaqueFormat ? 'yuv420p' : 'rgba'}`
       : 'scale=512:512:force_original_aspect_ratio=decrease:flags=fast_bilinear,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,setsar=1';
 
     await runFfmpeg(
       [
         '-y',
-        ...getFfmpegThreadArgs(),
+        '-threads',
+        '1',
         '-i',
         inputPath,
         '-vcodec',
@@ -312,6 +352,8 @@ export async function imageToWebpSticker(
         '-vf',
         vf,
         '-lossless',
+        '0',
+        '-compression_level',
         '0',
         '-q:v',
         '75',
@@ -828,9 +870,9 @@ export async function videoToStickerAndAudio(
       if (chosenWebpBuffer) {
         if (chosenWebpBuffer.length <= MAX_STICKER_BYTES) {
           startPassIndex = passes.length;
-        } else if (chosenWebpBuffer.length > MAX_STICKER_BYTES * 2.1 && passes.length > 3) {
+        } else if (chosenWebpBuffer.length > MAX_STICKER_BYTES * 1.85 && passes.length > 3) {
           startPassIndex = 3;
-        } else if (chosenWebpBuffer.length > MAX_STICKER_BYTES * 1.5 && passes.length > 2) {
+        } else if (chosenWebpBuffer.length > MAX_STICKER_BYTES * 1.32 && passes.length > 2) {
           startPassIndex = 2;
         } else {
           startPassIndex = 1;
@@ -860,8 +902,8 @@ export async function videoToStickerAndAudio(
               if (candidate.length <= MAX_STICKER_BYTES) {
                 break;
               }
-              if (candidate.length > MAX_STICKER_BYTES * 1.75 && i + 2 < passes.length) {
-                i += 1; // skip next pass when still way over 480 KB
+              if (candidate.length > MAX_STICKER_BYTES * 1.5 && i + 2 < passes.length) {
+                i += 1; // skip next pass when still substantially over 480 KB
               }
             }
           } catch (passErr) {
@@ -1005,7 +1047,7 @@ export async function extractAudioOnly(
   maxDurationSec: number,
   signal?: AbortSignal,
 ): Promise<{ oggBuffer: Buffer; durationSec: number; audioSizeKb: number }> {
-  return withFfmpegSlot(async () => {
+  return withAudioSlot(async () => {
     const tempId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const inputPath = path.join(os.tmpdir(), `figzap_aud_${tempId}.${ext || 'mp4'}`);
     const outputOggPath = path.join(os.tmpdir(), `figzap_aud_${tempId}.ogg`);
@@ -1024,7 +1066,8 @@ export async function extractAudioOnly(
       await runFfmpeg(
         [
           '-y',
-          ...getFfmpegThreadArgs(),
+          '-threads',
+          '1',
           '-i',
           inputPath,
           '-t',
@@ -1074,8 +1117,8 @@ export async function computeOggWaveform(oggBuffer: Buffer): Promise<Uint8Array 
     await fs.promises.writeFile(inputPath, oggBuffer);
     const { stdout } = await execFileAsync(
       'ffmpeg',
-      ['-nostdin', '-y', '-threads', '1', '-t', '4', '-i', inputPath, '-ac', '1', '-ar', '8000', '-f', 's16le', 'pipe:1'],
-      { encoding: 'buffer', maxBuffer: 8 * 1024 * 1024, timeout: 6_000 },
+      ['-nostdin', '-v', 'error', '-y', '-threads', '1', '-t', '4', '-i', inputPath, '-ac', '1', '-ar', '8000', '-f', 's16le', 'pipe:1'],
+      { encoding: 'buffer', maxBuffer: 8 * 1024 * 1024, timeout: 3_500 },
     );
     const totalSamples = Math.floor(stdout.length / 2);
     if (totalSamples < 64) return undefined;
