@@ -1,0 +1,221 @@
+import fs from 'fs';
+import path from 'path';
+import type { BotConfig, BotStats, ConversionLogItem } from '../src/types/bot.ts';
+
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const STORE_FILE = path.join(DATA_DIR, 'bot-store.json');
+export const PREVIEWS_DIR = path.join(DATA_DIR, 'previews');
+export const AUTH_DIR = path.join(DATA_DIR, 'wa-auth');
+
+export const DEFAULT_WELCOME_MESSAGE = [
+  'Olá {membro}! Seja bem-vindo(a) ao grupo 👋',
+  '',
+  'Aqui temos um bot automático de figurinhas. Veja o que cada comando faz:',
+  '• !fig - Envie ou responda a uma foto ou GIF para criar uma figurinha normal (sem áudio).',
+  '• !som - Envie um vídeo, marque um vídeo no grupo ou cole um link do TikTok, Instagram ou Twitter/X na frente para criar figurinha animada com áudio!',
+].join('\n');
+
+export const DEFAULT_BOT_CONFIG: BotConfig = {
+  prefix: '!',
+  cmdStickerAudio: 'som',
+  cmdStickerOnly: 'fig',
+  cmdAudioOnly: 'audio',
+  cmdHelp: 'menu',
+  packName: 'FigZap Studio',
+  authorName: 'Bot Figurinhas',
+  maxDurationSec: 10,
+  cropSquare: true,
+  alwaysSendAudioWithVideoSticker: true,
+  strictAudioProtection: true,
+  respondOwnMessages: true,
+  respondInGroups: true,
+  respondInPrivate: true,
+  autoDownloadSocialLinks: false,
+  welcomeEnabled: true,
+  welcomeMessage: DEFAULT_WELCOME_MESSAGE,
+};
+
+interface PersistedCounters {
+  totalWithAudio: number;
+  totalWithoutAudio: number;
+  totalErrors: number;
+}
+
+interface PersistedStore {
+  config: BotConfig;
+  logs: ConversionLogItem[];
+  counters: PersistedCounters;
+}
+
+function ensureDirs(): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(PREVIEWS_DIR)) {
+    fs.mkdirSync(PREVIEWS_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(AUTH_DIR)) {
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+  }
+}
+
+class ConfigStore {
+  private data: PersistedStore;
+
+  constructor() {
+    ensureDirs();
+    this.data = this.load();
+  }
+
+  private deriveCountersFromLogs(logs: ConversionLogItem[]): PersistedCounters {
+    const stickerSuccesses = logs.filter(
+      (item) => item.status === 'success' && item.command !== 'Boas-vindas',
+    );
+    return {
+      totalWithAudio: stickerSuccesses.filter((item) => item.hasAudio).length,
+      totalWithoutAudio: stickerSuccesses.filter((item) => !item.hasAudio).length,
+      totalErrors: logs.filter((item) => item.status === 'error').length,
+    };
+  }
+
+  private load(): PersistedStore {
+    try {
+      if (fs.existsSync(STORE_FILE)) {
+        const raw = fs.readFileSync(STORE_FILE, 'utf-8');
+        const parsed = JSON.parse(raw) as Partial<PersistedStore>;
+        const loadedCfg = {
+          ...DEFAULT_BOT_CONFIG,
+          ...(parsed.config || {}),
+          autoDownloadSocialLinks: false,
+        };
+        // Upgrade untouched legacy defaults from initial setup
+        if (loadedCfg.cmdStickerAudio === 'fig' && loadedCfg.cmdStickerOnly === 'sofig') {
+          loadedCfg.prefix = '/';
+          loadedCfg.cmdStickerAudio = 'som';
+          loadedCfg.cmdStickerOnly = 'fig';
+        }
+        const logs = Array.isArray(parsed.logs) ? parsed.logs.slice(0, 100) : [];
+        const derived = this.deriveCountersFromLogs(logs);
+        const counters: PersistedCounters = {
+          totalWithAudio:
+            typeof parsed.counters?.totalWithAudio === 'number'
+              ? parsed.counters.totalWithAudio
+              : derived.totalWithAudio,
+          totalWithoutAudio:
+            typeof parsed.counters?.totalWithoutAudio === 'number'
+              ? parsed.counters.totalWithoutAudio
+              : derived.totalWithoutAudio,
+          totalErrors:
+            typeof parsed.counters?.totalErrors === 'number'
+              ? parsed.counters.totalErrors
+              : derived.totalErrors,
+        };
+        return {
+          config: loadedCfg,
+          logs,
+          counters,
+        };
+      }
+    } catch {
+      // fallback to defaults if store file is malformed
+    }
+    return {
+      config: { ...DEFAULT_BOT_CONFIG },
+      logs: [],
+      counters: { totalWithAudio: 0, totalWithoutAudio: 0, totalErrors: 0 },
+    };
+  }
+
+  private save(): void {
+    ensureDirs();
+    const tmpFile = `${STORE_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(this.data, null, 2), 'utf-8');
+    fs.renameSync(tmpFile, STORE_FILE);
+  }
+
+  getConfig(): BotConfig {
+    return { ...this.data.config };
+  }
+
+  updateConfig(partial: Partial<BotConfig>): BotConfig {
+    const nextMax =
+      typeof partial.maxDurationSec === 'number'
+        ? Math.min(10, Math.max(2, Math.round(partial.maxDurationSec)))
+        : this.data.config.maxDurationSec;
+
+    this.data.config = {
+      ...this.data.config,
+      ...partial,
+      prefix: (partial.prefix ?? this.data.config.prefix).trim().slice(0, 3) || '!',
+      cmdStickerAudio:
+        (partial.cmdStickerAudio ?? this.data.config.cmdStickerAudio).trim().toLowerCase() || 'som',
+      cmdStickerOnly:
+        (partial.cmdStickerOnly ?? this.data.config.cmdStickerOnly).trim().toLowerCase() || 'fig',
+      cmdAudioOnly:
+        (partial.cmdAudioOnly ?? this.data.config.cmdAudioOnly).trim().toLowerCase() || 'audio',
+      cmdHelp: (partial.cmdHelp ?? this.data.config.cmdHelp).trim().toLowerCase() || 'menu',
+      packName: (partial.packName ?? this.data.config.packName).trim().slice(0, 40) || 'FigZap Studio',
+      authorName:
+        (partial.authorName ?? this.data.config.authorName).trim().slice(0, 40) || 'Bot Figurinhas',
+      maxDurationSec: nextMax,
+      autoDownloadSocialLinks: false,
+      welcomeMessage:
+        (partial.welcomeMessage ?? this.data.config.welcomeMessage).trim().slice(0, 1500) ||
+        DEFAULT_WELCOME_MESSAGE,
+    };
+    this.save();
+    return this.getConfig();
+  }
+
+  getLogs(): ConversionLogItem[] {
+    return [...this.data.logs];
+  }
+
+  addLog(entry: ConversionLogItem): ConversionLogItem[] {
+    this.data.logs = [entry, ...this.data.logs].slice(0, 100);
+    if (entry.command !== 'Boas-vindas') {
+      if (entry.status === 'success') {
+        if (entry.hasAudio) {
+          this.data.counters.totalWithAudio += 1;
+        } else {
+          this.data.counters.totalWithoutAudio += 1;
+        }
+      } else if (entry.status === 'error') {
+        this.data.counters.totalErrors += 1;
+      }
+    }
+    this.save();
+    return this.getLogs();
+  }
+
+  clearLogs(): void {
+    this.data.logs = [];
+    this.data.counters = { totalWithAudio: 0, totalWithoutAudio: 0, totalErrors: 0 };
+    this.save();
+  }
+
+  getStats(): BotStats {
+    const logs = this.data.logs;
+    const stickerSuccesses = logs.filter(
+      (item) => item.status === 'success' && item.command !== 'Boas-vindas',
+    );
+    const { totalWithAudio, totalWithoutAudio, totalErrors } = this.data.counters;
+    const videoDurations = stickerSuccesses
+      .filter((item) => item.mediaType === 'video' && item.durationSec > 0)
+      .map((item) => item.durationSec);
+    const avgDurationSec =
+      videoDurations.length > 0
+        ? Number((videoDurations.reduce((acc, v) => acc + v, 0) / videoDurations.length).toFixed(1))
+        : 0;
+
+    return {
+      totalStickers: totalWithAudio + totalWithoutAudio,
+      totalWithAudio,
+      totalWithoutAudio,
+      totalErrors,
+      avgDurationSec,
+    };
+  }
+}
+
+export const configStore = new ConfigStore();

@@ -1,0 +1,759 @@
+import {
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  HardDrive,
+  Loader2,
+  LogOut,
+  MessageSquare,
+  Phone,
+  QrCode,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+  Smartphone,
+  Unplug,
+  Upload,
+  Wifi,
+  WifiOff,
+} from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import type { SavedLocalSession } from '../App.tsx';
+import type { BotConfig, BotStateSnapshot } from '../types/bot.ts';
+
+interface ConnectionPanelProps {
+  botState: BotStateSnapshot;
+  savedSession: SavedLocalSession | null;
+  onStartQr: () => Promise<void>;
+  onStartPairing: (phoneNumber: string) => Promise<void>;
+  onDisconnect: (logout: boolean) => Promise<void>;
+  onRestoreSavedSession: (customBundle?: SavedLocalSession) => Promise<void>;
+  onSaveConfig: (next: Partial<BotConfig>) => Promise<void>;
+  onNavigateStudio: () => void;
+  onNavigateWelcome: () => void;
+}
+
+export function ConnectionPanel({
+  botState,
+  savedSession,
+  onStartQr,
+  onStartPairing,
+  onDisconnect,
+  onRestoreSavedSession,
+  onSaveConfig,
+  onNavigateStudio,
+  onNavigateWelcome,
+}: ConnectionPanelProps) {
+  const [phoneInput, setPhoneInput] = useState('55');
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [qrBusy, setQrBusy] = useState(false);
+  const [disconnectBusy, setDisconnectBusy] = useState(false);
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [packName, setPackName] = useState(botState.config.packName);
+  const [authorName, setAuthorName] = useState(botState.config.authorName);
+  const [savingMeta, setSavingMeta] = useState(false);
+  const [savedMeta, setSavedMeta] = useState(false);
+  const [togglingQuick, setTogglingQuick] = useState<'private' | 'audio' | null>(null);
+
+  useEffect(() => {
+    setPackName(botState.config.packName);
+    setAuthorName(botState.config.authorName);
+  }, [botState.config.packName, botState.config.authorName]);
+
+  const isConnected = botState.status === 'connected';
+  const isConnecting = botState.status === 'connecting';
+  const p = botState.config.prefix || '!';
+
+  async function handlePairingSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setLocalError(null);
+    const digits = phoneInput.replace(/\D/g, '');
+    if (digits.length < 10 || digits.length > 15) {
+      setLocalError('Digite o número completo com código do país e DDD (ex: 5511999999999).');
+      return;
+    }
+    setPairingBusy(true);
+    try {
+      await onStartPairing(digits);
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Erro ao solicitar código de convite.');
+    } finally {
+      setPairingBusy(false);
+    }
+  }
+
+  async function handleQrClick() {
+    setLocalError(null);
+    setQrBusy(true);
+    try {
+      await onStartQr();
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Erro ao gerar QR Code.');
+    } finally {
+      setQrBusy(false);
+    }
+  }
+
+  async function handleDisconnect(logout: boolean) {
+    setLocalError(null);
+    setDisconnectBusy(true);
+    try {
+      await onDisconnect(logout);
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Erro ao encerrar sessão.');
+    } finally {
+      setDisconnectBusy(false);
+    }
+  }
+
+  async function handleSaveMeta(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingMeta(true);
+    setSavedMeta(false);
+    setLocalError(null);
+    try {
+      await onSaveConfig({
+        packName: packName.trim() || 'FigZap Studio',
+        authorName: authorName.trim() || 'Bot Figurinhas',
+      });
+      setSavedMeta(true);
+      setTimeout(() => setSavedMeta(false), 2500);
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Erro ao salvar pacote e autor.');
+    } finally {
+      setSavingMeta(false);
+    }
+  }
+
+  async function handleCopyCode() {
+    if (!botState.pairingCode) return;
+    await navigator.clipboard.writeText(botState.pairingCode);
+    setCopiedCode(true);
+    setTimeout(() => setCopiedCode(false), 2000);
+  }
+
+  async function handleCopySampleCmd() {
+    await navigator.clipboard.writeText(`${p}${botState.config.cmdStickerAudio}`);
+    setCopiedCmd(true);
+    setTimeout(() => setCopiedCmd(false), 2000);
+  }
+
+  async function handleRestoreClick() {
+    setLocalError(null);
+    setRestoreBusy(true);
+    try {
+      await onRestoreSavedSession();
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Não foi possível restaurar a sessão.');
+    } finally {
+      setRestoreBusy(false);
+    }
+  }
+
+  function handleDownloadBackup() {
+    if (!savedSession) return;
+    const blob = new Blob([JSON.stringify(savedSession, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `figzap_sessao_${(savedSession.phone || 'bot').replace(/\D/g, '') || 'whatsapp'}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleImportBackup(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setLocalError(null);
+    setRestoreBusy(true);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as SavedLocalSession;
+      await onRestoreSavedSession(parsed);
+    } catch (err) {
+      setLocalError(
+        err instanceof Error ? err.message : 'Arquivo de backup de sessão inválido.',
+      );
+    } finally {
+      setRestoreBusy(false);
+    }
+  }
+
+  async function handleTogglePrivate() {
+    setLocalError(null);
+    setTogglingQuick('private');
+    try {
+      await onSaveConfig({ respondInPrivate: !botState.config.respondInPrivate });
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Erro ao alterar atendimento no privado.');
+    } finally {
+      setTogglingQuick(null);
+    }
+  }
+
+  async function handleToggleStrictAudio() {
+    setLocalError(null);
+    setTogglingQuick('audio');
+    try {
+      await onSaveConfig({ strictAudioProtection: !botState.config.strictAudioProtection });
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Erro ao alterar proteção de áudio.');
+    } finally {
+      setTogglingQuick(null);
+    }
+  }
+
+  const displayError = localError || botState.lastError;
+
+  return (
+    <div className="space-y-5 sm:space-y-8">
+      {/* Header + Live Online/Offline Status Summary */}
+      <div className="flex flex-col gap-3 sm:gap-4 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-slate-900">
+            Conexão do WhatsApp do Bot
+          </h1>
+          <p className="mt-1 text-sm text-slate-600 max-w-2xl">
+            Conecte um número separado para transformar fotos (<span className="font-mono">{p}{botState.config.cmdStickerOnly}</span>), vídeos normais ou marcados no grupo (<span className="font-mono">{p}{botState.config.cmdStickerAudio}</span>) e links do TikTok, Instagram e Twitter/X em figurinhas.
+          </p>
+        </div>
+
+        <div className="rounded-lg border border-slate-200 bg-white px-4 py-2.5 flex items-center gap-3 shrink-0">
+          {isConnected ? (
+            <>
+              <Wifi className="h-4 w-4 text-emerald-700 shrink-0" />
+              <div className="text-xs">
+                <p className="font-semibold text-emerald-700">Status: Online</p>
+                <p className="font-mono text-slate-600 tabular-nums">
+                  {botState.connectedPhone || 'Sessão ativa'}
+                </p>
+              </div>
+            </>
+          ) : (
+            <>
+              <WifiOff className="h-4 w-4 text-slate-500 shrink-0" />
+              <div className="text-xs">
+                <p className="font-semibold text-slate-800">
+                  {isConnecting ? 'Status: Conectando...' : 'Status: Offline'}
+                </p>
+                <p className="text-slate-500">
+                  {botState.status === 'qr_ready'
+                    ? 'QR Code aguardando leitura'
+                    : botState.status === 'pairing_ready'
+                      ? 'Código de convite ativo'
+                      : isConnecting && botState.hasDiskSession
+                        ? 'Reconectando sessão salva...'
+                        : isConnecting
+                          ? 'Abrindo conexão...'
+                          : 'Nenhuma sessão vinculada'}
+                </p>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+
+      {displayError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+        >
+          {displayError}
+        </div>
+      )}
+
+      {/* Pack Name & Author quick configuration bar */}
+      <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
+        <form
+          onSubmit={handleSaveMeta}
+          className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between"
+        >
+          <div className="grid flex-1 gap-3 sm:gap-4 sm:grid-cols-2">
+            <div>
+              <label htmlFor="conn-pack-name" className="block text-xs font-semibold text-slate-700">
+                Nome do Pacote da Figurinha
+              </label>
+              <input
+                id="conn-pack-name"
+                type="text"
+                maxLength={40}
+                value={packName}
+                onChange={(e) => setPackName(e.target.value)}
+                placeholder="Ex: FigZap Studio"
+                className="mt-1.5 w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-700 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label htmlFor="conn-author-name" className="block text-xs font-semibold text-slate-700">
+                Autor da Figurinha
+              </label>
+              <input
+                id="conn-author-name"
+                type="text"
+                maxLength={40}
+                value={authorName}
+                onChange={(e) => setAuthorName(e.target.value)}
+                placeholder="Ex: Seu Nome / Bot"
+                className="mt-1.5 w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-700 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-col-reverse sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5 sm:gap-3 shrink-0">
+            {savedMeta && (
+              <span className="inline-flex items-center justify-center gap-1 text-xs font-medium text-emerald-700">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                Salvo
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={onNavigateWelcome}
+              className="inline-flex min-h-[44px] sm:min-h-0 items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              Editar boas-vindas ({botState.config.welcomeEnabled ? 'Ativo' : 'Off'})
+            </button>
+            <button
+              type="submit"
+              disabled={savingMeta}
+              className="inline-flex min-h-[44px] sm:min-h-0 items-center justify-center gap-2 rounded-lg border border-slate-200 bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer"
+            >
+              {savingMeta ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+              Salvar Pacote e Autor
+            </button>
+          </div>
+        </form>
+
+        <div className="mt-4 border-t border-slate-200 pt-4 grid gap-3 sm:grid-cols-2">
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <MessageSquare className="h-4 w-4 text-emerald-700 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-900">
+                  Atendimento no Privado
+                </p>
+                <p className="text-[11px] text-slate-600">
+                  {botState.config.respondInPrivate
+                    ? 'Ativado: faz figurinhas em grupos e no chat privado.'
+                    : 'Desativado: ignora o privado e atende somente em grupos.'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleTogglePrivate}
+              disabled={togglingQuick === 'private'}
+              className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
+                botState.config.respondInPrivate
+                  ? 'border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-800'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              {togglingQuick === 'private'
+                ? 'Salvando...'
+                : botState.config.respondInPrivate
+                  ? 'Privado: Ativo'
+                  : 'Privado: Off'}
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <ShieldCheck className="h-4 w-4 text-emerald-700 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-900">
+                  Proteção Extra de Áudio ({p}{botState.config.cmdStickerAudio})
+                </p>
+                <p className="text-[11px] text-slate-600">
+                  {botState.config.strictAudioProtection
+                    ? 'Ativa: valida o áudio antes de enviar e bloqueia vídeo mudo.'
+                    : 'Desativada: envia a figurinha mesmo se o vídeo não tiver som.'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleToggleStrictAudio}
+              disabled={togglingQuick === 'audio'}
+              className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
+                botState.config.strictAudioProtection
+                  ? 'border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-800'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              {togglingQuick === 'audio'
+                ? 'Salvando...'
+                : botState.config.strictAudioProtection
+                  ? 'Proteção: Ativa'
+                  : 'Proteção: Off'}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Local Session Persistence & Hibernation Recovery Strip */}
+      <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex items-start gap-3">
+            <HardDrive className="h-5 w-5 text-emerald-700 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <h2 className="text-sm font-semibold text-slate-900">
+                Persistência Local do WhatsApp (Anti-Queda)
+              </h2>
+              <p className="text-xs text-slate-600">
+                {savedSession
+                  ? `Sessão salva automaticamente no navegador (${savedSession.phone || 'Bot'}). Se você fechar a aba ou o site hibernar, o login é restaurado sem precisar ler QR Code de novo.`
+                  : 'Assim que você conectar o WhatsApp, as credenciais serão salvas automaticamente no servidor e no seu navegador para não deslogar.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <input
+              ref={backupInputRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={handleImportBackup}
+              className="sr-only"
+            />
+
+            {!isConnected && savedSession && (
+              <button
+                type="button"
+                onClick={handleRestoreClick}
+                disabled={restoreBusy}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer"
+              >
+                {restoreBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                Restaurar WhatsApp salvo
+              </button>
+            )}
+
+            {savedSession && (
+              <button
+                type="button"
+                onClick={handleDownloadBackup}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Baixar backup
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => backupInputRef.current?.click()}
+              disabled={restoreBusy}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              Importar backup
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {isConnected ? (
+        <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6">
+          <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-2 text-emerald-700 text-sm font-medium">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>WhatsApp online e respondendo comandos</span>
+              </div>
+              <h2 className="text-lg sm:text-xl font-semibold text-slate-900">
+                {botState.connectedName || 'WhatsApp Bot'}
+              </h2>
+              <p className="font-mono text-sm text-slate-600 tabular-nums">
+                Número vinculado: {botState.connectedPhone || 'Sessão ativa'}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5 sm:flex sm:flex-wrap sm:items-center sm:gap-3">
+              <button
+                type="button"
+                onClick={onNavigateStudio}
+                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-medium text-white hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Testar vídeo / link no Estúdio
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDisconnect(false)}
+                disabled={disconnectBusy}
+                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
+              >
+                <Unplug className="h-4 w-4" />
+                Pausar conexão
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDisconnect(true)}
+                disabled={disconnectBusy}
+                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-red-200 bg-white px-4 py-2.5 text-sm font-medium text-red-700 hover:bg-red-50 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
+              >
+                <LogOut className="h-4 w-4" />
+                Desvincular aparelho
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-6 border-t border-slate-200 pt-6 grid gap-6 md:grid-cols-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">Comandos principais no chat</h3>
+              <p className="mt-1 text-sm text-slate-600">
+                Use <span className="font-mono text-slate-900">{p}{botState.config.cmdStickerOnly}</span> em fotos/imagens (figurinha sem áudio) ou{' '}
+                <span className="font-mono text-slate-900">{p}{botState.config.cmdStickerAudio}</span> /{' '}
+                <span className="font-mono text-slate-900">!{botState.config.cmdStickerAudio}</span> em vídeos, vídeos marcados no grupo ou links do TikTok, Instagram e X:
+              </p>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <code className="rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-sm font-semibold text-slate-900">
+                  {p}{botState.config.cmdStickerAudio}
+                </code>
+                <code className="rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-sm font-semibold text-slate-900">
+                  {p}{botState.config.cmdStickerOnly}
+                </code>
+                <button
+                  type="button"
+                  onClick={handleCopySampleCmd}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  {copiedCmd ? <Check className="h-3.5 w-3.5 text-emerald-700" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedCmd ? 'Copiado' : 'Copiar comando'}
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">Metadados, fila e boas-vindas</h3>
+              <p className="mt-1 text-sm text-slate-600 leading-relaxed">
+                Figurinhas assinadas com o pacote{' '}
+                <strong className="text-slate-900">{botState.config.packName}</strong> e autor{' '}
+                <strong className="text-slate-900">{botState.config.authorName}</strong>. Boas-vindas em grupos:{' '}
+                <strong className="text-slate-900">
+                  {botState.config.welcomeEnabled ? 'Ativas' : 'Desativadas'}
+                </strong>
+                . Fila de atendimento:{' '}
+                <strong className="font-mono text-slate-900 tabular-nums">
+                  {botState.queue?.totalCount ?? 0}/{botState.queue?.maxSize ?? 30}
+                </strong>{' '}
+                (até 4 em paralelo · máx. 6 por pessoa).
+              </p>
+            </div>
+          </div>
+        </section>
+      ) : (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2 items-stretch">
+          {/* Option 1: Phone Number Pairing Code */}
+          <section className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-4 sm:p-6">
+            <div>
+              <div className="flex items-center justify-between gap-4">
+                <div className="flex items-center gap-2.5">
+                  <Phone className="h-5 w-5 text-emerald-700 shrink-0" />
+                  <h2 className="text-base sm:text-lg font-semibold text-slate-900">
+                    Conectar com Número e Código
+                  </h2>
+                </div>
+                <span className="text-xs font-medium text-slate-500 whitespace-nowrap">
+                  Sem câmera
+                </span>
+              </div>
+
+              <p className="mt-2 text-sm text-slate-600">
+                Digite o número do WhatsApp separado que vai virar o bot (com DDI + DDD). Você receberá um código de 8 dígitos para digitar no aparelho.
+              </p>
+
+              <form onSubmit={handlePairingSubmit} className="mt-5 space-y-4">
+                <div>
+                  <label
+                    htmlFor="bot-phone-input"
+                    className="block text-xs font-medium text-slate-700"
+                  >
+                    Número do WhatsApp do Bot (somente dígitos, com DDI)
+                  </label>
+                  <div className="mt-1.5 flex flex-col sm:flex-row gap-2.5 sm:gap-2">
+                    <input
+                      id="bot-phone-input"
+                      type="tel"
+                      inputMode="numeric"
+                      value={phoneInput}
+                      onChange={(e) => setPhoneInput(e.target.value)}
+                      placeholder="5511999999999"
+                      className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 font-mono text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-700 focus:outline-none focus:ring-2 focus:ring-emerald-700/15 tabular-nums"
+                    />
+                    <button
+                      type="submit"
+                      disabled={pairingBusy}
+                      className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-medium text-white hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer w-full sm:w-auto"
+                    >
+                      {pairingBusy ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          Gerando...
+                        </>
+                      ) : (
+                        'Gerar código'
+                      )}
+                    </button>
+                  </div>
+                  <p className="mt-1.5 text-xs text-slate-500">
+                    Exemplo Brasil: <span className="font-mono">55</span> (país) +{' '}
+                    <span className="font-mono">11</span> (DDD) +{' '}
+                    <span className="font-mono">999999999</span>.
+                  </p>
+                </div>
+              </form>
+
+              {botState.pairingCode && (
+                <div className="mt-5 rounded-lg border border-emerald-200 bg-emerald-50/70 p-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-xs font-medium text-emerald-800 truncate">
+                      Código para {botState.pairingPhone}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleCopyCode}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md border border-emerald-200 bg-white px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-50 cursor-pointer shrink-0"
+                    >
+                      {copiedCode ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copiedCode ? 'Copiado' : 'Copiar código'}
+                    </button>
+                  </div>
+                  <div className="mt-3 text-center font-mono text-2xl sm:text-3xl font-semibold tracking-[0.16em] sm:tracking-[0.22em] text-slate-900 tabular-nums">
+                    {botState.pairingCode}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="mt-6 border-t border-slate-200 pt-4 text-xs text-slate-600 space-y-1">
+              <p className="font-medium text-slate-800">Onde inserir o código no WhatsApp:</p>
+              <p>1. Abra o WhatsApp do bot → Configurações → Aparelhos conectados.</p>
+              <p>2. Toque em Conectar aparelho → Conectar com número de telefone.</p>
+              <p>3. Digite os 8 dígitos exibidos acima.</p>
+            </div>
+          </section>
+
+          {/* Option 2: QR Code */}
+          <section className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-4 sm:p-6">
+            <div>
+              <div className="flex items-center justify-between gap-4">
+                <div className="flex items-center gap-2.5">
+                  <QrCode className="h-5 w-5 text-emerald-700 shrink-0" />
+                  <h2 className="text-lg font-semibold text-slate-900">
+                    Conectar via QR Code
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleQrClick}
+                  disabled={qrBusy || isConnecting}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${qrBusy || isConnecting ? 'animate-spin' : ''}`} />
+                  {botState.qrDataUrl ? 'Atualizar QR' : 'Gerar QR Code'}
+                </button>
+              </div>
+
+              <p className="mt-2 text-sm text-slate-600">
+                Prefere escanear com a câmera? Gere um QR Code ao vivo e leia usando o WhatsApp do número dedicado ao bot.
+              </p>
+
+              <div className="mt-5 flex min-h-[240px] flex-col items-center justify-center rounded-lg border border-slate-200 bg-slate-50 p-6">
+                {botState.qrDataUrl ? (
+                  <div className="space-y-3 text-center">
+                    <img
+                      src={botState.qrDataUrl}
+                      alt="QR Code para conectar o WhatsApp do bot"
+                      className="mx-auto h-52 w-52 rounded-lg border border-slate-200 bg-white p-2"
+                    />
+                    <p className="text-xs text-slate-500">
+                      Aguardando leitura no WhatsApp...
+                    </p>
+                  </div>
+                ) : isConnecting || qrBusy ? (
+                  <div className="flex flex-col items-center gap-3 text-center">
+                    <Loader2 className="h-7 w-7 animate-spin text-emerald-700" />
+                    <p className="text-sm text-slate-600">
+                      Estabelecendo sessão segura com o WhatsApp...
+                    </p>
+                  </div>
+                ) : (
+                  <div className="flex flex-col items-center gap-3 text-center max-w-xs">
+                    <Smartphone className="h-8 w-8 text-slate-400" />
+                    <p className="text-sm text-slate-600">
+                      Clique em Gerar QR Code para iniciar o pareamento pela câmera.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleQrClick}
+                      className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                    >
+                      Gerar QR Code agora
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-6 border-t border-slate-200 pt-4 text-xs text-slate-600 space-y-1">
+              <p className="font-medium text-slate-800">Dica de isolamento:</p>
+              <p>
+                As credenciais ficam salvas localmente na sessão do bot, permitindo usar um chip ou WhatsApp Business exclusivo separado do seu aparelho pessoal.
+              </p>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* 3-Platform Capabilities */}
+      <section className="border-t border-slate-200 pt-8">
+        <h2 className="text-base font-semibold text-slate-900">
+          Comandos e plataformas atendidas pelo bot
+        </h2>
+        <div className="mt-4 grid gap-6 md:grid-cols-3">
+          <div className="space-y-1.5">
+            <p className="text-xs font-mono text-slate-500">01. Fotos, GIFs e Vídeos no Grupo</p>
+            <h3 className="text-sm font-semibold text-slate-900">
+              !fig para foto/GIF · !som para vídeo marcado
+            </h3>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              Envie uma imagem ou GIF com <span className="font-mono">!{botState.config.cmdStickerOnly}</span> para figurinha normal, ou marque qualquer vídeo no grupo respondendo com <span className="font-mono">!{botState.config.cmdStickerAudio}</span> / <span className="font-mono">{p}{botState.config.cmdStickerAudio}</span> para gerar figurinha com áudio.
+            </p>
+          </div>
+          <div className="space-y-1.5">
+            <p className="text-xs font-mono text-slate-500">02. TikTok e Instagram</p>
+            <h3 className="text-sm font-semibold text-slate-900">
+              Links diretos com !som ou /som
+            </h3>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              Cole o link do TikTok ou Reel/Post do Instagram na frente de <span className="font-mono">!{botState.config.cmdStickerAudio}</span> (ou direto no chat) para baixar o vídeo e transformar em figurinha animada com áudio.
+            </p>
+          </div>
+          <div className="space-y-1.5">
+            <p className="text-xs font-mono text-slate-500">03. Twitter / X</p>
+            <h3 className="text-sm font-semibold text-slate-900">
+              Vídeos e posts do X sem marca d&apos;água
+            </h3>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              Envie qualquer link de <span className="font-mono">x.com</span> ou <span className="font-mono">twitter.com</span> com <span className="font-mono">!{botState.config.cmdStickerAudio}</span> ou <span className="font-mono">/{botState.config.cmdStickerAudio}</span> (ou direto no chat) para baixar o vídeo e converter em figurinha com áudio.
+            </p>
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}
