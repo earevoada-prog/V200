@@ -26,6 +26,7 @@ import crypto from 'crypto';
 import { EventEmitter } from 'events';
 import fs from 'fs';
 import https from 'https';
+import path from 'path';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import type {
@@ -281,6 +282,14 @@ function formatPairingCode(code: string): string {
   return clean;
 }
 
+function isCredsAuthenticated(
+  creds: { registered?: boolean; me?: { id?: string }; account?: unknown } | null | undefined,
+): boolean {
+  if (!creds || typeof creds !== 'object') return false;
+  // Pairing code sets registered=true; QR pairing in Baileys v7 populates me.id + account without registered=true
+  return Boolean(creds.registered || (creds.me?.id && creds.account));
+}
+
 const MESSAGE_DEDUPE_TTL_MS = 30 * 60 * 1000;
 const REQUEST_FINGERPRINT_TTL_MS = 4 * 1000;
 const MAX_UNREGISTERED_RECONNECT_ATTEMPTS = 6;
@@ -302,12 +311,14 @@ class WhatsAppBotManager extends EventEmitter {
   private connectedName: string | null = null;
   private lastError: string | null = null;
   private pauseAutoRestore = false;
+  private sessionInvalidated = false;
   private authSyncVersion = 0;
   private authSyncTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private connectingTimer: NodeJS.Timeout | null = null;
   private healthWatchdogTimer: NodeJS.Timeout | null = null;
   private socketStartQueue: Promise<void> = Promise.resolve();
+  private activeSaveCredsQueue: Promise<void> = Promise.resolve();
   private readonly bootedAtMs = Date.now();
   private lastSocketActivityAt = Date.now();
   private consecutiveWatchdogFailures = 0;
@@ -374,6 +385,7 @@ class WhatsAppBotManager extends EventEmitter {
       hasDiskSession: this.hasRegisteredSession(),
       authSyncVersion: this.authSyncVersion,
       pauseAutoRestore: this.pauseAutoRestore,
+      sessionInvalidated: this.sessionInvalidated,
       config: configStore.getConfig(),
       logs: configStore.getLogs(),
       stats: configStore.getStats(),
@@ -547,7 +559,20 @@ class WhatsAppBotManager extends EventEmitter {
         this.authSyncVersion += 1;
         this.emitUpdate();
       }
-    }, 4_000);
+    }, 1_200);
+  }
+
+  private queueSaveCreds(expectedGen: number, fn: () => Promise<void>): Promise<void> {
+    const next = this.activeSaveCredsQueue
+      .then(async () => {
+        if (expectedGen !== this.generation) return;
+        await fn();
+      })
+      .catch((err) => {
+        console.error('[FigZap] Falha ao salvar credenciais:', err);
+      });
+    this.activeSaveCredsQueue = next;
+    return next;
   }
 
   private stopHealthWatchdog(): void {
@@ -630,13 +655,26 @@ class WhatsAppBotManager extends EventEmitter {
 
   hasRegisteredSession(): boolean {
     try {
-      const credsPath = `${AUTH_DIR}/creds.json`;
+      const credsPath = path.join(AUTH_DIR, 'creds.json');
       if (!fs.existsSync(credsPath)) return false;
-      const creds = JSON.parse(fs.readFileSync(credsPath, 'utf-8')) as { registered?: boolean };
-      return Boolean(creds.registered);
+      const creds = JSON.parse(fs.readFileSync(credsPath, 'utf-8')) as {
+        registered?: boolean;
+        me?: { id?: string };
+        account?: unknown;
+      };
+      return isCredsAuthenticated(creds);
     } catch {
       return false;
     }
+  }
+
+  async exportAuthBundleAsync(): Promise<{
+    files: Record<string, string>;
+    phone: string | null;
+    name: string | null;
+  } | null> {
+    await this.activeSaveCredsQueue.catch(() => {});
+    return this.exportAuthBundle();
   }
 
   exportAuthBundle(): { files: Record<string, string>; phone: string | null; name: string | null } | null {
@@ -647,7 +685,7 @@ class WhatsAppBotManager extends EventEmitter {
     const entries = fs.readdirSync(AUTH_DIR);
     for (const name of entries) {
       if (!name.endsWith('.json')) continue;
-      const fullPath = `${AUTH_DIR}/${name}`;
+      const fullPath = path.join(AUTH_DIR, name);
       if (fs.statSync(fullPath).isFile()) {
         files[name] = fs.readFileSync(fullPath, 'utf-8');
       }
@@ -664,33 +702,53 @@ class WhatsAppBotManager extends EventEmitter {
     if (!files || typeof files !== 'object' || typeof files['creds.json'] !== 'string') {
       throw new Error('Backup de sessão inválido (creds.json ausente).');
     }
-    let parsedCreds: { registered?: boolean } | null = null;
+    let parsedCreds: { registered?: boolean; me?: { id?: string }; account?: unknown } | null = null;
     try {
-      parsedCreds = JSON.parse(files['creds.json']) as { registered?: boolean };
+      parsedCreds = JSON.parse(files['creds.json']) as {
+        registered?: boolean;
+        me?: { id?: string };
+        account?: unknown;
+      };
     } catch {
       throw new Error('Arquivo creds.json do backup está corrompido.');
     }
-    if (!parsedCreds?.registered) {
+    if (!isCredsAuthenticated(parsedCreds)) {
       throw new Error('Sessão salva não estava autenticada.');
     }
 
     this.pauseAutoRestore = false;
+    this.sessionInvalidated = false;
     this.reconnectAttempts = 0;
     this.restartRequiredCount = 0;
     this.badSessionCount = 0;
     await this.closeCurrentSocketSilently(true);
+    await this.activeSaveCredsQueue.catch(() => {});
     this.wipeAuthDir();
+
+    const writeTasks: Array<Promise<void>> = [];
     for (const [name, content] of Object.entries(files)) {
-      if (!/^[a-zA-Z0-9._-]+\.json$/.test(name)) continue;
-      if (typeof content !== 'string') continue;
-      fs.writeFileSync(`${AUTH_DIR}/${name}`, content, 'utf-8');
+      if (
+        !name ||
+        typeof content !== 'string' ||
+        !name.endsWith('.json') ||
+        name.includes('/') ||
+        name.includes('\\') ||
+        name.includes('..') ||
+        name.includes('\0') ||
+        path.basename(name) !== name
+      ) {
+        continue;
+      }
+      writeTasks.push(fs.promises.writeFile(path.join(AUTH_DIR, name), content, 'utf-8'));
     }
+    await Promise.all(writeTasks);
     await this.startSocket({ mode: 'resume' });
   }
 
   async initOnBoot(): Promise<void> {
     if (this.hasRegisteredSession()) {
       this.pauseAutoRestore = false;
+      this.sessionInvalidated = false;
       await this.startSocket({ mode: 'resume' });
     }
   }
@@ -700,6 +758,7 @@ class WhatsAppBotManager extends EventEmitter {
       this.wipeAuthDir();
     }
     this.pauseAutoRestore = false;
+    this.sessionInvalidated = false;
     this.reconnectAttempts = 0;
     this.restartRequiredCount = 0;
     this.badSessionCount = 0;
@@ -718,6 +777,7 @@ class WhatsAppBotManager extends EventEmitter {
     // Pairing code requires a fresh unregistered session
     this.wipeAuthDir();
     this.pauseAutoRestore = false;
+    this.sessionInvalidated = false;
     this.reconnectAttempts = 0;
     this.restartRequiredCount = 0;
     this.badSessionCount = 0;
@@ -765,6 +825,9 @@ class WhatsAppBotManager extends EventEmitter {
     this.stopHealthWatchdog();
     this.isIntentionalClose = true;
     this.pauseAutoRestore = true;
+    if (logout) {
+      this.sessionInvalidated = true;
+    }
     this.generation += 1;
     this.reconnectAttempts = 0;
     this.restartRequiredCount = 0;
@@ -792,6 +855,7 @@ class WhatsAppBotManager extends EventEmitter {
       }
     }
 
+    await this.activeSaveCredsQueue.catch(() => {});
     if (logout) {
       this.wipeAuthDir();
     }
@@ -994,19 +1058,13 @@ class WhatsAppBotManager extends EventEmitter {
         this.consecutiveWatchdogFailures = 0;
       });
 
-      let saveCredsQueue = Promise.resolve();
       sock.ev.on('creds.update', () => {
         this.lastSocketActivityAt = Date.now();
-        saveCredsQueue = saveCredsQueue
-          .then(() => saveCreds())
-          .then(() => {
-            if (myGen === this.generation && !this.isIntentionalClose) {
-              this.scheduleAuthSyncNotification();
-            }
-          })
-          .catch((err) => {
-            console.error('[FigZap] Falha ao salvar creds.update:', err);
-          });
+        void this.queueSaveCreds(myGen, () => saveCreds()).then(() => {
+          if (myGen === this.generation && !this.isIntentionalClose) {
+            this.scheduleAuthSyncNotification();
+          }
+        });
       });
 
       sock.ev.on('connection.update', async (update) => {
@@ -1063,16 +1121,23 @@ class WhatsAppBotManager extends EventEmitter {
           this.restartRequiredCount = 0;
           this.badSessionCount = 0;
           this.pauseAutoRestore = false;
+          this.sessionInvalidated = false;
           this.lastSocketActivityAt = Date.now();
           this.consecutiveWatchdogFailures = 0;
           this.status = 'connected';
           this.connectedPhone = formatPhoneFromJid(sock.user?.id);
           this.connectedName = sock.user?.name || 'WhatsApp Bot';
           this.lastError = null;
-          this.authSyncVersion += 1;
           this.startHealthWatchdog(sock, myGen);
           this.emitUpdate();
           this.drainWaitingQueue(sock, myGen);
+          // Flush latest auth creds to disk before notifying UI backup sync
+          void this.queueSaveCreds(myGen, () => saveCreds()).then(() => {
+            if (myGen === this.generation && !this.isIntentionalClose && this.status === 'connected') {
+              this.authSyncVersion += 1;
+              this.emitUpdate();
+            }
+          });
         }
 
         if (connection === 'close') {
@@ -1097,6 +1162,7 @@ class WhatsAppBotManager extends EventEmitter {
             this.restartRequiredCount = 0;
             this.badSessionCount = 0;
             this.pauseAutoRestore = true;
+            this.sessionInvalidated = statusCode === DisconnectReason.loggedOut;
             this.status = 'disconnected';
             this.qrDataUrl = null;
             this.pairingCode = null;

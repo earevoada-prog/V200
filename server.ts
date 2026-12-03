@@ -79,7 +79,7 @@ async function cleanupOldPreviews(): Promise<void> {
 
 async function startServer(): Promise<void> {
   const app = express();
-  const restoreJsonParser = express.json({ limit: '25mb' });
+  const restoreJsonParser = express.json({ limit: '50mb' });
   const standardJsonParser = express.json({ limit: '2mb' });
   app.use((req, res, next) => {
     if (req.path === '/api/whatsapp/session-restore') {
@@ -164,8 +164,8 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.get('/api/whatsapp/session-backup', (_req, res) => {
-    const bundle = whatsappManager.exportAuthBundle();
+  app.get('/api/whatsapp/session-backup', async (_req, res) => {
+    const bundle = await whatsappManager.exportAuthBundleAsync();
     if (!bundle) {
       res.status(404).json({ error: 'Nenhuma sessão autenticada disponível para backup.' });
       return;
@@ -193,6 +193,8 @@ async function startServer(): Promise<void> {
         !force &&
         (current.status === 'connected' ||
           current.status === 'connecting' ||
+          current.status === 'qr_ready' ||
+          current.status === 'pairing_ready' ||
           current.hasDiskSession ||
           current.pauseAutoRestore)
       ) {

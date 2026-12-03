@@ -79,6 +79,7 @@ export interface BotStateSnapshot {
   hasDiskSession?: boolean;
   authSyncVersion?: number;
   pauseAutoRestore?: boolean;
+  sessionInvalidated?: boolean;
   config: BotConfig;
   logs: ConversionLogItem[];
   stats: BotStats;

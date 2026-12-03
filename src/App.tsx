@@ -251,6 +251,15 @@ async function readSavedSessionAsync(): Promise<SavedLocalSession | null> {
   return readLocalStorageBackup();
 }
 
+function buildCompactLocalBackup(bundle: SavedLocalSession): SavedLocalSession {
+  const compactFiles: Record<string, string> = {};
+  for (const [name, content] of Object.entries(bundle.files)) {
+    if (name.startsWith('pre-key-')) continue;
+    compactFiles[name] = content;
+  }
+  return { ...bundle, files: compactFiles };
+}
+
 async function writeSavedSessionAsync(bundle: SavedLocalSession): Promise<void> {
   const db = await openSessionIdb();
   if (db) {
@@ -267,11 +276,17 @@ async function writeSavedSessionAsync(bundle: SavedLocalSession): Promise<void> 
   }
   try {
     const serialized = JSON.stringify(bundle);
-    // Keep small bundles mirrored in localStorage for instant initial render; large bundles stay safe in IndexedDB
-    if (serialized.length < 1_800_000) {
+    if (serialized.length < 3_500_000) {
       localStorage.setItem(SESSION_STORAGE_KEY, serialized);
-    } else {
-      localStorage.removeItem(SESSION_STORAGE_KEY);
+      return;
+    }
+  } catch {
+    // fallback to compact localStorage mirror below
+  }
+  try {
+    const compactSerialized = JSON.stringify(buildCompactLocalBackup(bundle));
+    if (compactSerialized.length < 3_500_000) {
+      localStorage.setItem(SESSION_STORAGE_KEY, compactSerialized);
     }
   } catch {
     // Ignore localStorage quota exceeded; IndexedDB already persists full backup
@@ -322,24 +337,34 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
+    let restoreRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    let latestSnapshot: BotStateSnapshot | null = null;
 
     const maybeAutoRestore = async (snapshot: BotStateSnapshot) => {
+      latestSnapshot = snapshot;
       if (!active || !snapshot || !snapshot.config) return;
       if (snapshot.status !== 'disconnected') return;
-      if (snapshot.hasDiskSession || snapshot.pauseAutoRestore || snapshot.lastError) return;
-      if (localStorage.getItem(AUTO_RESTORE_PAUSED_KEY) === '1') return;
+      if (snapshot.hasDiskSession || snapshot.pauseAutoRestore || snapshot.sessionInvalidated) {
+        return;
+      }
+      try {
+        if (localStorage.getItem(AUTO_RESTORE_PAUSED_KEY) === '1') return;
+      } catch {
+        // ignore storage access issues
+      }
 
       const now = Date.now();
-      if (autoRestoreInFlightRef.current || now - lastAutoRestoreAttemptRef.current < 10_000) {
+      if (autoRestoreInFlightRef.current || now - lastAutoRestoreAttemptRef.current < 4_000) {
         return;
       }
 
-      const cached = await readSavedSessionAsync();
-      if (!active || !cached?.files) return;
-
       autoRestoreInFlightRef.current = true;
       lastAutoRestoreAttemptRef.current = now;
+      let shouldScheduleRetry = false;
       try {
+        const cached = await readSavedSessionAsync();
+        if (!active || !cached?.files) return;
+
         const restoreResp = await fetch('/api/whatsapp/session-restore', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -348,11 +373,21 @@ export default function App() {
         if (restoreResp.ok) {
           const restored = (await restoreResp.json()) as { state?: BotStateSnapshot };
           if (active && restored.state) setBotState(restored.state);
+        } else if (restoreResp.status >= 500) {
+          shouldScheduleRetry = true;
         }
       } catch {
-        // ignore silent auto-restore failure
+        shouldScheduleRetry = true;
       } finally {
         autoRestoreInFlightRef.current = false;
+        if (shouldScheduleRetry && active && !restoreRetryTimer) {
+          restoreRetryTimer = setTimeout(() => {
+            restoreRetryTimer = null;
+            if (active && latestSnapshot) {
+              void maybeAutoRestore(latestSnapshot);
+            }
+          }, 4_000);
+        }
       }
     };
 
@@ -408,52 +443,79 @@ export default function App() {
 
     return () => {
       active = false;
+      if (restoreRetryTimer) clearTimeout(restoreRetryTimer);
       if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
       if (evtSource) evtSource.close();
       clearInterval(keepAliveTimer);
     };
   }, []);
 
-  // Only pause auto-restore on explicit fatal disconnect/conflict so transient errors never block recovery
+  // Only clear saved credentials when the phone explicitly revoked/logged out the linked device
   useEffect(() => {
-    if (botState.pauseAutoRestore) {
-      try {
-        localStorage.setItem(AUTO_RESTORE_PAUSED_KEY, '1');
-      } catch {
-        // ignore storage errors
-      }
+    if (botState.sessionInvalidated) {
+      void clearSavedSessionAsync();
+      setSavedSession(null);
     }
-  }, [botState.pauseAutoRestore]);
+  }, [botState.sessionInvalidated]);
 
-  // Automatically cache & refresh WhatsApp credentials + config in IndexedDB whenever creds update or every 2 min
+  // Automatically cache & refresh WhatsApp credentials + config in IndexedDB/localStorage whenever connected or creds update
   useEffect(() => {
     if (botState.status !== 'connected') return;
     let active = true;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryAttempt = 0;
     try {
       localStorage.removeItem(AUTO_RESTORE_PAUSED_KEY);
     } catch {
       // ignore storage errors
     }
 
+    const scheduleQuickRetry = () => {
+      if (!active || retryAttempt >= 4 || retryTimer) return;
+      const delays = [800, 2000, 4000, 8000];
+      const delay = delays[retryAttempt] ?? 8000;
+      retryAttempt += 1;
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        syncBackup();
+      }, delay);
+    };
+
     const syncBackup = () => {
       fetch('/api/whatsapp/session-backup')
         .then((res) => (res.ok ? res.json() : null))
         .then(async (bundle: SavedLocalSession | null) => {
-          if (!active || !bundle || !bundle.files) return;
+          if (!active) return;
+          if (!bundle || !bundle.files) {
+            scheduleQuickRetry();
+            return;
+          }
+          retryAttempt = 0;
           await writeSavedSessionAsync(bundle);
           if (active) setSavedSession(bundle);
         })
         .catch(() => {
-          // ignore backup error
+          scheduleQuickRetry();
         });
+    };
+
+    const handleVisibilityOrHide = () => {
+      if (document.visibilityState === 'hidden') {
+        syncBackup();
+      }
     };
 
     syncBackup();
     const refreshTimer = setInterval(syncBackup, 2 * 60 * 1000);
+    document.addEventListener('visibilitychange', handleVisibilityOrHide);
+    window.addEventListener('pagehide', syncBackup);
 
     return () => {
       active = false;
+      if (retryTimer) clearTimeout(retryTimer);
       clearInterval(refreshTimer);
+      document.removeEventListener('visibilitychange', handleVisibilityOrHide);
+      window.removeEventListener('pagehide', syncBackup);
     };
   }, [botState.status, botState.connectedPhone, botState.authSyncVersion]);
 
