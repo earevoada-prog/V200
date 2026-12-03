@@ -61,7 +61,7 @@ import {
 
 installSoundStickerProtoPatch();
 
-const logger = pino({ level: 'silent' });
+const logger = pino({ level: 'error' });
 const WA_UPLOAD_HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 16, family: 4 });
 const WA_WS_HTTPS_AGENT = new https.Agent({ keepAlive: false, family: 4 });
 const WA_SOCKET_HTTPS_AGENT = new https.Agent({
@@ -1084,26 +1084,18 @@ class WhatsAppBotManager extends EventEmitter {
         retryRequestDelayMs: 500,
         maxMsgRetryCount: 3,
         syncFullHistory: false,
-        shouldSyncHistoryMessage: ({ syncType }) =>
-          syncType !== proto.HistorySync.HistorySyncType.FULL,
+        // Keep history sync disabled so Baileys v7 never enters AwaitingInitialSync (ev.buffer)
+        // or runs doAppStateSync/downloadHistory inside messageMutex, which stalls incoming commands.
+        // LID-PN mappings are still captured from message envelopes, USync, and LinkedProfiles updates.
+        shouldSyncHistoryMessage: () => false,
         enableAutoSessionRecreation: true,
         enableRecentMessageCache: true,
         generateHighQualityLinkPreview: false,
-        shouldIgnoreJid: (jid) => {
-          if (
-            !jid ||
-            jid === 'status@broadcast' ||
-            jid.endsWith('@newsletter') ||
-            jid.endsWith('@broadcast')
-          ) {
-            return true;
-          }
-          const cfg = configStore.getConfig();
-          if (jid.endsWith('@g.us')) {
-            return !cfg.respondInGroups;
-          }
-          return !cfg.respondInPrivate;
-        },
+        shouldIgnoreJid: (jid) =>
+          !jid ||
+          jid === 'status@broadcast' ||
+          jid.endsWith('@newsletter') ||
+          jid.endsWith('@broadcast'),
         getMessage: async (key) => {
           if (!key?.id) return undefined;
           const entry = this.sentMessageStore.get(key.id);
@@ -1664,9 +1656,6 @@ class WhatsAppBotManager extends EventEmitter {
 
     const config = configStore.getConfig();
     const isGroup = jid.endsWith('@g.us');
-    if (isGroup && !config.respondInGroups) return;
-    if (!isGroup && !config.respondInPrivate) return;
-    if (msg.key.fromMe && !config.respondOwnMessages) return;
 
     const content = unwrapMessage(msg.message);
     if (!content) return;
@@ -1674,6 +1663,23 @@ class WhatsAppBotManager extends EventEmitter {
     const text = extractTextFromMessage(content);
     const matchedCmd = this.matchCommand(text);
     if (!matchedCmd) return;
+
+    if (isGroup && !config.respondInGroups) {
+      console.log(`[FigZap] Comando "${matchedCmd}" ignorado (respondInGroups=false).`);
+      return;
+    }
+    if (!isGroup && !config.respondInPrivate) {
+      console.log(`[FigZap] Comando "${matchedCmd}" ignorado (respondInPrivate=false).`);
+      return;
+    }
+    if (msg.key.fromMe && !config.respondOwnMessages) {
+      console.log(`[FigZap] Comando "${matchedCmd}" ignorado (respondOwnMessages=false).`);
+      return;
+    }
+
+    console.log(
+      `[FigZap] Comando recebido: "${matchedCmd}" (${isGroup ? 'grupo' : 'privado'}, fromMe=${Boolean(msg.key.fromMe)})`,
+    );
 
     // Check if the command message also includes a TikTok, Instagram or Twitter/X link
     const directUrl = extractUrlFromText(text);
