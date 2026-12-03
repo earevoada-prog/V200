@@ -117,7 +117,7 @@ async function startServer(): Promise<void> {
 
     const heartbeat = setInterval(() => {
       res.write(': keepalive\n\n');
-    }, 25000);
+    }, 12000);
 
     req.on('close', () => {
       clearInterval(heartbeat);

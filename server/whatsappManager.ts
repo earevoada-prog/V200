@@ -61,7 +61,7 @@ import {
 
 installSoundStickerProtoPatch();
 
-const logger = pino({ level: 'error' });
+const logger = pino({ level: 'warn' });
 const WA_UPLOAD_HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 16, family: 4 });
 const WA_WS_HTTPS_AGENT = new https.Agent({ keepAlive: false, family: 4 });
 const WA_SOCKET_HTTPS_AGENT = new https.Agent({
@@ -75,7 +75,7 @@ const MAX_PER_USER_QUEUE = 6;
 const MAX_CONCURRENT_WORKERS = 6;
 const MEDIA_DOWNLOAD_TIMEOUT_MS = 8_500;
 const WORKER_JOB_TIMEOUT_MS = 120_000;
-const SEND_MESSAGE_TIMEOUT_MS = 45_000;
+const SEND_MESSAGE_TIMEOUT_MS = 35_000;
 const MEDIA_PREPARE_TIMEOUT_MS = 45_000;
 const MAX_WA_MEDIA_BYTES = 60 * 1024 * 1024;
 
@@ -294,12 +294,13 @@ function isCredsAuthenticated(
 const MESSAGE_DEDUPE_TTL_MS = 30 * 60 * 1000;
 const REQUEST_FINGERPRINT_TTL_MS = 4 * 1000;
 const MAX_UNREGISTERED_RECONNECT_ATTEMPTS = 6;
-const MAX_BAD_SESSION_ATTEMPTS = 5;
+const MAX_BAD_SESSION_ATTEMPTS = 8;
 const VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const WATCHDOG_INTERVAL_MS = 15_000;
-const WATCHDOG_IDLE_PROBE_MS = 75_000;
-const WATCHDOG_PING_TIMEOUT_MS = 15_000;
-const CONNECTING_STALL_TIMEOUT_MS = 50_000;
+const WATCHDOG_IDLE_PROBE_MS = 30_000;
+const WATCHDOG_HEARTBEAT_MAX_MS = 45_000;
+const WATCHDOG_PING_TIMEOUT_MS = 10_000;
+const CONNECTING_STALL_TIMEOUT_MS = 45_000;
 const RECONNECT_CLOSE_COOLDOWN_MS = 1_000;
 const RECOVER_COOLDOWN_MS = 25_000;
 const GROUP_CACHE_TTL_MS = 15 * 60 * 1000;
@@ -326,9 +327,11 @@ class WhatsAppBotManager extends EventEmitter {
   private activeSaveCredsQueue: Promise<void> = Promise.resolve();
   private readonly bootedAtMs = Date.now();
   private lastSocketActivityAt = Date.now();
+  private lastHealthPingOkAt = Date.now();
   private lastSocketClosedAt = 0;
   private lastRecoveryAt = 0;
   private consecutiveWatchdogFailures = 0;
+  private consecutiveSendTimeouts = 0;
   private isIntentionalClose = false;
   private pairingRequestedForSocket = false;
   private pendingPairingPhone: string | null = null;
@@ -484,6 +487,58 @@ class WhatsAppBotManager extends EventEmitter {
     );
   }
 
+  private enableTcpKeepAlive(sock: WASocket | null): void {
+    if (!sock) return;
+    try {
+      const wsClient = sock.ws as unknown as {
+        socket?: {
+          _socket?: {
+            setKeepAlive?: (enable: boolean, initialDelay?: number) => void;
+            setNoDelay?: (noDelay?: boolean) => void;
+          };
+        };
+      };
+      wsClient?.socket?._socket?.setKeepAlive?.(true, 15_000);
+      wsClient?.socket?._socket?.setNoDelay?.(true);
+    } catch {
+      // ignore socket option errors on closing transports
+    }
+  }
+
+  private isSendTimeoutError(err: unknown): boolean {
+    const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+    return (
+      msg.includes('tempo esgotado ao enviar') ||
+      msg.includes('tempo esgotado ao entregar') ||
+      msg.includes('send text timeout') ||
+      msg.includes('reply timeout') ||
+      msg.includes('error reply timeout')
+    );
+  }
+
+  private markSendSuccess(): void {
+    this.consecutiveSendTimeouts = 0;
+  }
+
+  private recordSendTimeout(sock: WASocket, err: unknown): boolean {
+    if (this.sock !== sock || this.isIntentionalClose || !this.hasRegisteredSession()) {
+      return false;
+    }
+    if (!this.isSendTimeoutError(err)) {
+      return false;
+    }
+    this.consecutiveSendTimeouts += 1;
+    if (this.consecutiveSendTimeouts >= 2) {
+      console.warn(
+        `[FigZap Connection Filter] ${this.consecutiveSendTimeouts} timeouts consecutivos de envio; recuperando sessão...`,
+      );
+      this.consecutiveSendTimeouts = 0;
+      this.recoverDeadSocket(sock, true);
+      return true;
+    }
+    return false;
+  }
+
   private recoverDeadSocket(sock: WASocket, forceFromWatchdog = false): void {
     if (
       this.isIntentionalClose ||
@@ -500,7 +555,8 @@ class WhatsAppBotManager extends EventEmitter {
     const transportClosed = this.isTransportClosed(sock);
     const now = Date.now();
     if (!transportClosed) {
-      if (now - this.lastRecoveryAt < RECOVER_COOLDOWN_MS) {
+      const minCooldownMs = forceFromWatchdog ? 10_000 : RECOVER_COOLDOWN_MS;
+      if (now - this.lastRecoveryAt < minCooldownMs) {
         return;
       }
       if (!forceFromWatchdog && now - this.lastSocketActivityAt < RECOVER_COOLDOWN_MS) {
@@ -618,7 +674,9 @@ class WhatsAppBotManager extends EventEmitter {
 
   private startHealthWatchdog(sock: WASocket, myGen: number): void {
     this.stopHealthWatchdog();
-    this.lastSocketActivityAt = Date.now();
+    const now = Date.now();
+    this.lastSocketActivityAt = now;
+    this.lastHealthPingOkAt = now;
     this.healthWatchdogTimer = setInterval(() => {
       void this.runHealthCheck(sock, myGen);
     }, WATCHDOG_INTERVAL_MS);
@@ -632,19 +690,16 @@ class WhatsAppBotManager extends EventEmitter {
       return;
     }
 
-    const wsClient = (sock as { ws?: { isOpen?: boolean; isClosed?: boolean } }).ws;
-    if (wsClient?.isOpen === false || wsClient?.isClosed === true) {
+    if (this.isTransportClosed(sock)) {
       console.warn('[FigZap Watchdog] WebSocket fechado silenciosamente; reconectando...');
-      this.recoverDeadSocket(sock);
+      this.recoverDeadSocket(sock, true);
       return;
     }
 
-    if (this.activeRequests.length > 0) {
-      this.consecutiveWatchdogFailures = 0;
-      return;
-    }
-
-    if (Date.now() - this.lastSocketActivityAt < WATCHDOG_IDLE_PROBE_MS) {
+    const now = Date.now();
+    const idleMs = now - this.lastSocketActivityAt;
+    const sincePingOkMs = now - this.lastHealthPingOkAt;
+    if (idleMs < WATCHDOG_IDLE_PROBE_MS && sincePingOkMs < WATCHDOG_HEARTBEAT_MAX_MS) {
       return;
     }
 
@@ -667,14 +722,16 @@ class WhatsAppBotManager extends EventEmitter {
         return;
       }
       this.consecutiveWatchdogFailures = 0;
-      this.lastSocketActivityAt = Date.now();
+      const ackNow = Date.now();
+      this.lastSocketActivityAt = ackNow;
+      this.lastHealthPingOkAt = ackNow;
     } catch {
       if (myGen !== this.generation || this.isIntentionalClose || this.sock !== sock) {
         return;
       }
       this.consecutiveWatchdogFailures += 1;
-      if (this.consecutiveWatchdogFailures >= 3 || this.isTransportClosed(sock)) {
-        console.warn('[FigZap Watchdog] Socket sem resposta após 3 pings; reiniciando sessão...');
+      if (this.consecutiveWatchdogFailures >= 2 || this.isTransportClosed(sock)) {
+        console.warn('[FigZap Watchdog] Socket sem resposta após 2 pings; reiniciando sessão...');
         this.recoverDeadSocket(sock, true);
       }
     }
@@ -1026,7 +1083,7 @@ class WhatsAppBotManager extends EventEmitter {
       this.cachedBaileysVersion = { version, fetchedAt: now };
       return version;
     } catch {
-      return this.cachedBaileysVersion?.version ?? [2, 3000, 1027934701];
+      return this.cachedBaileysVersion?.version ?? [2, 3000, 1056491763];
     }
   }
 
@@ -1074,6 +1131,9 @@ class WhatsAppBotManager extends EventEmitter {
         if (myGen !== this.generation) return;
       }
 
+      await this.activeSaveCredsQueue.catch(() => {});
+      if (myGen !== this.generation) return;
+
       const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
       const version = await this.getBaileysVersion();
 
@@ -1107,9 +1167,9 @@ class WhatsAppBotManager extends EventEmitter {
           keys: makeCacheableSignalKeyStore(state.keys, logger),
         },
         markOnlineOnConnect: true,
-        connectTimeoutMs: 30_000,
-        defaultQueryTimeoutMs: 60_000,
-        keepAliveIntervalMs: 35_000,
+        connectTimeoutMs: 25_000,
+        defaultQueryTimeoutMs: 25_000,
+        keepAliveIntervalMs: 30_000,
         retryRequestDelayMs: 500,
         maxMsgRetryCount: 3,
         syncFullHistory: false,
@@ -1144,9 +1204,13 @@ class WhatsAppBotManager extends EventEmitter {
         this.lastSocketActivityAt = Date.now();
         this.consecutiveWatchdogFailures = 0;
       };
+      const onWsOpen = () => {
+        markAlive();
+        this.enableTcpKeepAlive(sock);
+      };
       wsEmitter?.on?.('frame', markAlive);
       wsEmitter?.on?.('pong', markAlive);
-      wsEmitter?.on?.('open', markAlive);
+      wsEmitter?.on?.('open', onWsOpen);
 
       sock.ev.on('creds.update', () => {
         this.lastSocketActivityAt = Date.now();
@@ -1213,8 +1277,12 @@ class WhatsAppBotManager extends EventEmitter {
           this.badSessionCount = 0;
           this.pauseAutoRestore = false;
           this.sessionInvalidated = false;
-          this.lastSocketActivityAt = Date.now();
+          const nowOpen = Date.now();
+          this.lastSocketActivityAt = nowOpen;
+          this.lastHealthPingOkAt = nowOpen;
           this.consecutiveWatchdogFailures = 0;
+          this.consecutiveSendTimeouts = 0;
+          this.enableTcpKeepAlive(sock);
           this.status = 'connected';
           this.connectedPhone = formatPhoneFromJid(sock.user?.id);
           this.connectedName = sock.user?.name || 'WhatsApp Bot';
@@ -1224,7 +1292,7 @@ class WhatsAppBotManager extends EventEmitter {
             if (myGen === this.generation && this.status === 'connected') {
               this.connectionReplacedCount = 0;
             }
-          }, 60_000);
+          }, 20_000);
           this.startHealthWatchdog(sock, myGen);
           this.emitUpdate();
           this.drainWaitingQueue(sock, myGen);
@@ -1286,8 +1354,9 @@ class WhatsAppBotManager extends EventEmitter {
 
           if (statusCode === DisconnectReason.connectionReplaced) {
             this.connectionReplacedCount += 1;
-            // Allow 1 gentle recovery after a 6s cooldown in case of transient edge overlap or closed tab handoff
-            if (this.connectionReplacedCount === 1 && this.hasRegisteredSession()) {
+            // Allow up to 3 recoveries with progressive backoff in case of transient edge overlaps or container handoffs
+            if (this.connectionReplacedCount <= 3 && this.hasRegisteredSession()) {
+              const backoffMs = [6_000, 12_000, 20_000][this.connectionReplacedCount - 1] ?? 20_000;
               this.status = 'connecting';
               this.lastError = null;
               this.emitUpdate();
@@ -1296,7 +1365,7 @@ class WhatsAppBotManager extends EventEmitter {
                 if (myGen === this.generation && !this.isIntentionalClose) {
                   void this.startSocket({ mode: 'resume' });
                 }
-              }, 8_000);
+              }, backoffMs);
               return;
             }
             // Repeated 440 means another instance/tab is actively competing; pause cleanly to avoid ping-pong loop
@@ -1403,6 +1472,11 @@ class WhatsAppBotManager extends EventEmitter {
         this.consecutiveWatchdogFailures = 0;
 
         for (const msg of messages) {
+          if (!msg.message && msg.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT) {
+            console.warn(
+              `[FigZap] Mensagem recebida sem descriptografia (CIPHERTEXT) de ${msg.key?.remoteJid || 'desconhecido'}.`,
+            );
+          }
           if (type !== 'notify') {
             // Accept recent 'append' messages sent during a brief offline/reconnect window (< 5 min)
             const msgTsMs = parseProtoUint64(msg.messageTimestamp) * 1000;
@@ -1611,6 +1685,7 @@ class WhatsAppBotManager extends EventEmitter {
           SEND_MESSAGE_TIMEOUT_MS,
           'send text timeout',
         );
+        this.markSendSuccess();
         this.rememberBotMessage(sent?.key.id, sent?.message);
         return;
       } catch (err) {
@@ -1619,6 +1694,7 @@ class WhatsAppBotManager extends EventEmitter {
           return;
         }
         if (attempt === 1) {
+          this.recordSendTimeout(sock, err);
           console.warn('[FigZap] Falha ao enviar resposta de texto:', err);
           return;
         }
@@ -1998,9 +2074,12 @@ class WhatsAppBotManager extends EventEmitter {
             'reply timeout',
           );
           this.rememberBotMessage(errReply?.key.id, errReply?.message);
+          this.markSendSuccess();
         } catch (notifyErr) {
           if (this.isTransportClosed(job.sock) || this.isSocketConnectionError(notifyErr)) {
             this.recoverDeadSocket(job.sock);
+          } else {
+            this.recordSendTimeout(job.sock, notifyErr);
           }
         }
         if (this.isTransportClosed(job.sock)) {
@@ -2091,6 +2170,7 @@ class WhatsAppBotManager extends EventEmitter {
             SEND_MESSAGE_TIMEOUT_MS,
             'Tempo esgotado ao enviar áudio pelo WhatsApp.',
           );
+          this.markSendSuccess();
           this.rememberBotMessage(sentAudio?.key.id, sentAudio?.message);
           this.recordLog({
             id: logId,
@@ -2230,6 +2310,7 @@ class WhatsAppBotManager extends EventEmitter {
           SEND_MESSAGE_TIMEOUT_MS,
           'Tempo esgotado ao enviar o áudio pelo WhatsApp.',
         );
+        this.markSendSuccess();
         this.rememberBotMessage(sentAudio?.key.id, sentAudio?.message);
         this.recordLog({
           id: logId,
@@ -2339,8 +2420,11 @@ class WhatsAppBotManager extends EventEmitter {
         return;
       }
 
+      const triggeredRecoveryByTimeout = this.recordSendTimeout(sock, err);
       if (
-        (this.isTransportClosed(sock) || this.isSocketConnectionError(err)) &&
+        (triggeredRecoveryByTimeout ||
+          this.isTransportClosed(sock) ||
+          this.isSocketConnectionError(err)) &&
         !this.isIntentionalClose &&
         this.hasRegisteredSession()
       ) {
@@ -2350,7 +2434,7 @@ class WhatsAppBotManager extends EventEmitter {
             this.waitingQueue.unshift({ ...job, retryCount: (job.retryCount ?? 0) + 1 });
           }
         }
-        this.recoverDeadSocket(sock);
+        this.recoverDeadSocket(sock, triggeredRecoveryByTimeout);
         return;
       }
 
@@ -2447,9 +2531,12 @@ class WhatsAppBotManager extends EventEmitter {
           'error reply timeout',
         );
         this.rememberBotMessage(errReply?.key.id, errReply?.message);
+        this.markSendSuccess();
       } catch (notifyErr) {
         if (this.isTransportClosed(sock) || this.isSocketConnectionError(notifyErr)) {
           this.recoverDeadSocket(sock);
+        } else {
+          this.recordSendTimeout(sock, notifyErr);
         }
       }
 
@@ -2883,6 +2970,7 @@ class WhatsAppBotManager extends EventEmitter {
       SEND_MESSAGE_TIMEOUT_MS,
       'Tempo esgotado ao enviar a figurinha pelo WhatsApp.',
     );
+    this.markSendSuccess();
   }
 
   private async sendNativeSoundSticker(
@@ -2983,6 +3071,7 @@ class WhatsAppBotManager extends EventEmitter {
         SEND_MESSAGE_TIMEOUT_MS,
         'Tempo esgotado ao entregar a figurinha com som no WhatsApp.',
       );
+      this.markSendSuccess();
     } finally {
       unregister();
     }

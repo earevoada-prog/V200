@@ -408,11 +408,20 @@ export default function App() {
 
     let evtSource: EventSource | null = null;
     let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastSseActivityAt = Date.now();
 
     const connectSse = () => {
       if (!active) return;
+      if (evtSource) {
+        evtSource.close();
+        evtSource = null;
+      }
       evtSource = new EventSource('/api/whatsapp/events');
+      evtSource.onopen = () => {
+        lastSseActivityAt = Date.now();
+      };
       evtSource.onmessage = (event) => {
+        lastSseActivityAt = Date.now();
         try {
           const parsed = JSON.parse(event.data) as BotStateSnapshot;
           if (active && parsed && parsed.config) {
@@ -425,14 +434,18 @@ export default function App() {
       };
       evtSource.onerror = () => {
         if (!active || !evtSource) return;
-        if (evtSource.readyState === EventSource.CLOSED) {
+        refreshState();
+        if (
+          evtSource.readyState === EventSource.CLOSED ||
+          Date.now() - lastSseActivityAt > 35 * 1000
+        ) {
           evtSource.close();
           evtSource = null;
           if (!sseReconnectTimer) {
             sseReconnectTimer = setTimeout(() => {
               sseReconnectTimer = null;
               connectSse();
-            }, 3000);
+            }, 2500);
           }
         }
       };
@@ -443,7 +456,11 @@ export default function App() {
     const handleWakeup = () => {
       if (!active) return;
       refreshState();
-      if (!evtSource || evtSource.readyState === EventSource.CLOSED) {
+      if (
+        !evtSource ||
+        evtSource.readyState === EventSource.CLOSED ||
+        Date.now() - lastSseActivityAt > 35 * 1000
+      ) {
         if (sseReconnectTimer) {
           clearTimeout(sseReconnectTimer);
           sseReconnectTimer = null;
@@ -462,10 +479,21 @@ export default function App() {
     window.addEventListener('focus', handleWakeup);
     window.addEventListener('online', handleWakeup);
 
-    // Periodic lightweight ping while panel is open to reduce server hibernation
-    const keepAliveTimer = setInterval(() => {
-      fetch('/api/health').catch(() => {});
-    }, 45 * 1000);
+    // Periodic state sync while panel is open so UI never shows stale "Bot Online" status
+    const stateSyncTimer = setInterval(() => {
+      refreshState();
+      if (
+        !evtSource ||
+        evtSource.readyState === EventSource.CLOSED ||
+        Date.now() - lastSseActivityAt > 35 * 1000
+      ) {
+        if (sseReconnectTimer) {
+          clearTimeout(sseReconnectTimer);
+          sseReconnectTimer = null;
+        }
+        connectSse();
+      }
+    }, 20 * 1000);
 
     return () => {
       active = false;
@@ -475,7 +503,7 @@ export default function App() {
       if (restoreRetryTimer) clearTimeout(restoreRetryTimer);
       if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
       if (evtSource) evtSource.close();
-      clearInterval(keepAliveTimer);
+      clearInterval(stateSyncTimer);
     };
   }, []);
 
