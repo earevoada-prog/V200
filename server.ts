@@ -164,6 +164,17 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/whatsapp/reconnect', async (_req, res) => {
+    try {
+      await whatsappManager.reconnectSavedSession();
+      res.json({ ok: true, state: whatsappManager.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Falha ao reconectar sessão salva.',
+      });
+    }
+  });
+
   app.get('/api/whatsapp/session-backup', async (_req, res) => {
     const bundle = await whatsappManager.exportAuthBundleAsync();
     if (!bundle) {

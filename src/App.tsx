@@ -391,16 +391,20 @@ export default function App() {
       }
     };
 
-    fetch('/api/whatsapp/state')
-      .then((res) => res.json())
-      .then(async (data: BotStateSnapshot) => {
-        if (!active || !data || !data.config) return;
-        setBotState(data);
-        await maybeAutoRestore(data);
-      })
-      .catch(() => {
-        // ignore initial fetch error, SSE will recover
-      });
+    const refreshState = () => {
+      fetch('/api/whatsapp/state')
+        .then((res) => res.json())
+        .then(async (data: BotStateSnapshot) => {
+          if (!active || !data || !data.config) return;
+          setBotState(data);
+          await maybeAutoRestore(data);
+        })
+        .catch(() => {
+          // ignore fetch error, SSE will recover
+        });
+    };
+
+    refreshState();
 
     let evtSource: EventSource | null = null;
     let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -436,6 +440,28 @@ export default function App() {
 
     connectSse();
 
+    const handleWakeup = () => {
+      if (!active) return;
+      refreshState();
+      if (!evtSource || evtSource.readyState === EventSource.CLOSED) {
+        if (sseReconnectTimer) {
+          clearTimeout(sseReconnectTimer);
+          sseReconnectTimer = null;
+        }
+        connectSse();
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        handleWakeup();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', handleWakeup);
+    window.addEventListener('online', handleWakeup);
+
     // Periodic lightweight ping while panel is open to reduce server hibernation
     const keepAliveTimer = setInterval(() => {
       fetch('/api/health').catch(() => {});
@@ -443,6 +469,9 @@ export default function App() {
 
     return () => {
       active = false;
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', handleWakeup);
+      window.removeEventListener('online', handleWakeup);
       if (restoreRetryTimer) clearTimeout(restoreRetryTimer);
       if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
       if (evtSource) evtSource.close();
@@ -581,6 +610,26 @@ export default function App() {
     await writeSavedSessionAsync(target);
     setSavedSession(target);
     if (data.state) setBotState(data.state);
+  }
+
+  async function handleReconnect() {
+    try {
+      localStorage.removeItem(AUTO_RESTORE_PAUSED_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    if (botState.hasDiskSession) {
+      const resp = await fetch('/api/whatsapp/reconnect', { method: 'POST' });
+      const data = (await resp.json()) as { error?: string; state?: BotStateSnapshot };
+      if (resp.ok) {
+        if (data.state) setBotState(data.state);
+        return;
+      }
+      if (!savedSession) {
+        throw new Error(data.error || 'Não foi possível reconectar a sessão do WhatsApp.');
+      }
+    }
+    await handleRestoreSavedSession();
   }
 
   async function handleSaveConfig(next: Partial<BotConfig>) {
@@ -810,6 +859,7 @@ export default function App() {
                 onStartPairing={handleStartPairing}
                 onDisconnect={handleDisconnect}
                 onRestoreSavedSession={handleRestoreSavedSession}
+                onReconnect={handleReconnect}
                 onSaveConfig={handleSaveConfig}
                 onNavigateStudio={() => setActiveSection('studio')}
                 onNavigateWelcome={() => setActiveSection('welcome')}

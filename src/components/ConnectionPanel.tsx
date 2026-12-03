@@ -29,6 +29,7 @@ interface ConnectionPanelProps {
   onStartPairing: (phoneNumber: string) => Promise<void>;
   onDisconnect: (logout: boolean) => Promise<void>;
   onRestoreSavedSession: (customBundle?: SavedLocalSession) => Promise<void>;
+  onReconnect: () => Promise<void>;
   onSaveConfig: (next: Partial<BotConfig>) => Promise<void>;
   onNavigateStudio: () => void;
   onNavigateWelcome: () => void;
@@ -41,6 +42,7 @@ export function ConnectionPanel({
   onStartPairing,
   onDisconnect,
   onRestoreSavedSession,
+  onReconnect,
   onSaveConfig,
   onNavigateStudio,
   onNavigateWelcome,
@@ -50,6 +52,7 @@ export function ConnectionPanel({
   const [qrBusy, setQrBusy] = useState(false);
   const [disconnectBusy, setDisconnectBusy] = useState(false);
   const [restoreBusy, setRestoreBusy] = useState(false);
+  const [reconnectBusy, setReconnectBusy] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -153,6 +156,18 @@ export function ConnectionPanel({
       setLocalError(err instanceof Error ? err.message : 'Não foi possível restaurar a sessão.');
     } finally {
       setRestoreBusy(false);
+    }
+  }
+
+  async function handleReconnectClick() {
+    setLocalError(null);
+    setReconnectBusy(true);
+    try {
+      await onReconnect();
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Não foi possível reconectar a sessão.');
+    } finally {
+      setReconnectBusy(false);
     }
   }
 
@@ -265,9 +280,27 @@ export function ConnectionPanel({
       {displayError && (
         <div
           role="alert"
-          className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+          className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
         >
-          {displayError}
+          <span>{displayError}</span>
+          {!isConnected &&
+            !isConnecting &&
+            (botState.hasDiskSession || savedSession) &&
+            !botState.sessionInvalidated && (
+              <button
+                type="button"
+                onClick={handleReconnectClick}
+                disabled={reconnectBusy || restoreBusy}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-red-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-red-800 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
+              >
+                {reconnectBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                Reconectar agora
+              </button>
+            )}
         </div>
       )}
 
@@ -426,19 +459,19 @@ export function ConnectionPanel({
               className="sr-only"
             />
 
-            {!isConnected && savedSession && (
+            {!isConnected && (savedSession || botState.hasDiskSession) && (
               <button
                 type="button"
-                onClick={handleRestoreClick}
-                disabled={restoreBusy}
+                onClick={botState.hasDiskSession ? handleReconnectClick : handleRestoreClick}
+                disabled={restoreBusy || reconnectBusy || isConnecting}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer"
               >
-                {restoreBusy ? (
+                {restoreBusy || reconnectBusy || isConnecting ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <RefreshCw className="h-3.5 w-3.5" />
                 )}
-                Restaurar WhatsApp salvo
+                {botState.hasDiskSession ? 'Reconectar WhatsApp' : 'Restaurar WhatsApp salvo'}
               </button>
             )}
 
