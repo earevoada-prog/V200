@@ -7,7 +7,9 @@ import {
   Loader2,
   LogOut,
   MessageSquare,
+  Moon,
   Phone,
+  Power,
   QrCode,
   RefreshCw,
   Save,
@@ -31,6 +33,8 @@ interface ConnectionPanelProps {
   onRestoreSavedSession: (customBundle?: SavedLocalSession) => Promise<void>;
   onReconnect: () => Promise<void>;
   onSaveConfig: (next: Partial<BotConfig>) => Promise<void>;
+  onToggleBotPower: () => Promise<void>;
+  togglingBotPower: boolean;
   onNavigateStudio: () => void;
   onNavigateWelcome: () => void;
 }
@@ -44,6 +48,8 @@ export function ConnectionPanel({
   onRestoreSavedSession,
   onReconnect,
   onSaveConfig,
+  onToggleBotPower,
+  togglingBotPower,
   onNavigateStudio,
   onNavigateWelcome,
 }: ConnectionPanelProps) {
@@ -134,17 +140,46 @@ export function ConnectionPanel({
     }
   }
 
+  async function copyTextSafe(value: string): Promise<boolean> {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(value);
+        return true;
+      }
+    } catch {
+      // Fall back to textarea selection copy inside restricted iframes
+    }
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = value;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
   async function handleCopyCode() {
     if (!botState.pairingCode) return;
-    await navigator.clipboard.writeText(botState.pairingCode);
-    setCopiedCode(true);
-    setTimeout(() => setCopiedCode(false), 2000);
+    const copied = await copyTextSafe(botState.pairingCode);
+    if (copied) {
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 2000);
+    }
   }
 
   async function handleCopySampleCmd() {
-    await navigator.clipboard.writeText(`${p}${botState.config.cmdStickerAudio}`);
-    setCopiedCmd(true);
-    setTimeout(() => setCopiedCmd(false), 2000);
+    const copied = await copyTextSafe(`${p}${botState.config.cmdStickerAudio}`);
+    if (copied) {
+      setCopiedCmd(true);
+      setTimeout(() => setCopiedCmd(false), 2000);
+    }
   }
 
   async function handleRestoreClick() {
@@ -284,7 +319,6 @@ export function ConnectionPanel({
         >
           <span>{displayError}</span>
           {!isConnected &&
-            !isConnecting &&
             (botState.hasDiskSession || savedSession) &&
             !botState.sessionInvalidated && (
               <button
@@ -503,23 +537,53 @@ export function ConnectionPanel({
         <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6">
           <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
             <div className="space-y-1.5">
-              <div className="flex items-center gap-2 text-emerald-700 text-sm font-medium">
-                <CheckCircle2 className="h-4 w-4 shrink-0" />
-                <span>WhatsApp online e respondendo comandos</span>
-              </div>
+              {botState.config.botPaused ? (
+                <div className="flex items-center gap-2 text-amber-700 text-sm font-medium">
+                  <Moon className="h-4 w-4 shrink-0" />
+                  <span>Bot em descanso (WhatsApp conectado, sem responder comandos)</span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 text-emerald-700 text-sm font-medium">
+                  <CheckCircle2 className="h-4 w-4 shrink-0" />
+                  <span>WhatsApp online e respondendo comandos</span>
+                </div>
+              )}
               <h2 className="text-lg sm:text-xl font-semibold text-slate-900">
                 {botState.connectedName || 'WhatsApp Bot'}
               </h2>
               <p className="font-mono text-sm text-slate-600 tabular-nums">
                 Número vinculado: {botState.connectedPhone || 'Sessão ativa'}
               </p>
+              {botState.config.botPaused && (
+                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 max-w-xl">
+                  Seu WhatsApp continua conectado normalmente sem precisar ler QR Code de novo. Clique em{' '}
+                  <span className="font-semibold">Ligar bot agora</span> quando quiser que ele volte a responder.
+                </p>
+              )}
             </div>
 
             <div className="grid grid-cols-1 gap-2.5 sm:flex sm:flex-wrap sm:items-center sm:gap-3">
               <button
                 type="button"
+                onClick={() => void onToggleBotPower()}
+                disabled={togglingBotPower}
+                className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer ${
+                  botState.config.botPaused
+                    ? 'bg-emerald-700 text-white hover:bg-emerald-800'
+                    : 'border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                }`}
+              >
+                {togglingBotPower ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Power className="h-4 w-4" />
+                )}
+                {botState.config.botPaused ? 'Ligar bot agora' : 'Desligar bot (Descanso)'}
+              </button>
+              <button
+                type="button"
                 onClick={onNavigateStudio}
-                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-medium text-white hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Testar vídeo / link no Estúdio
               </button>
@@ -530,7 +594,7 @@ export function ConnectionPanel({
                 className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
               >
                 <Unplug className="h-4 w-4" />
-                Pausar conexão
+                Desconectar sessão
               </button>
               <button
                 type="button"

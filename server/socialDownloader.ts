@@ -1290,13 +1290,19 @@ async function downloadFromInstagram(
   try {
     throwIfAborted(signal);
     let igTimer: NodeJS.Timeout | null = null;
+    let onIgAbort: (() => void) | null = null;
     const res = await Promise.race([
       instagramGetUrl(cleanUrl),
       new Promise<never>((_resolve, reject) => {
+        onIgAbort = () => reject(new Error('Operação cancelada por tempo limite.'));
+        if (signal) {
+          signal.addEventListener('abort', onIgAbort, { once: true });
+        }
         igTimer = setTimeout(() => reject(new Error('instagram-url-direct timeout')), 10_000);
       }),
     ]).finally(() => {
       if (igTimer) clearTimeout(igTimer);
+      if (signal && onIgAbort) signal.removeEventListener('abort', onIgAbort);
     });
     const author = res.post_info?.owner_username ? `@${res.post_info.owner_username}` : undefined;
     const videoDetail = res.media_details?.find((m) => m.type === 'video' && m.url);

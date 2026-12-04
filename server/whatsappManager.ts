@@ -170,6 +170,8 @@ interface QueuedStickerRequest {
   commandLabel: string;
   retryCount?: number;
   fingerprintKey?: string;
+  reactChain?: Promise<void>;
+  reactFinished?: boolean;
 }
 
 function unwrapMessage(msg?: proto.IMessage | null): proto.IMessage | null {
@@ -294,14 +296,15 @@ function isCredsAuthenticated(
 const MESSAGE_DEDUPE_TTL_MS = 30 * 60 * 1000;
 const REQUEST_FINGERPRINT_TTL_MS = 4 * 1000;
 const MAX_UNREGISTERED_RECONNECT_ATTEMPTS = 6;
-const MAX_BAD_SESSION_ATTEMPTS = 8;
 const VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const WATCHDOG_INTERVAL_MS = 15_000;
 const WATCHDOG_IDLE_PROBE_MS = 30_000;
 const WATCHDOG_HEARTBEAT_MAX_MS = 45_000;
 const WATCHDOG_PING_TIMEOUT_MS = 10_000;
 const CONNECTING_STALL_TIMEOUT_MS = 45_000;
-const RECONNECT_CLOSE_COOLDOWN_MS = 1_000;
+const CONNECTING_SUPERVISOR_MAX_MS = 55_000;
+const SUPERVISOR_INTERVAL_MS = 20_000;
+const RECONNECT_CLOSE_COOLDOWN_MS = 1_800;
 const RECOVER_COOLDOWN_MS = 25_000;
 const GROUP_CACHE_TTL_MS = 15 * 60 * 1000;
 const SENT_MESSAGE_TTL_MS = 30 * 60 * 1000;
@@ -323,9 +326,11 @@ class WhatsAppBotManager extends EventEmitter {
   private connectingTimer: NodeJS.Timeout | null = null;
   private connectionStableTimer: NodeJS.Timeout | null = null;
   private healthWatchdogTimer: NodeJS.Timeout | null = null;
+  private supervisorTimer: NodeJS.Timeout | null = null;
   private socketStartQueue: Promise<void> = Promise.resolve();
   private activeSaveCredsQueue: Promise<void> = Promise.resolve();
   private readonly bootedAtMs = Date.now();
+  private connectingStartedAt = 0;
   private lastSocketActivityAt = Date.now();
   private lastHealthPingOkAt = Date.now();
   private lastSocketClosedAt = 0;
@@ -352,6 +357,7 @@ class WhatsAppBotManager extends EventEmitter {
   private waitingQueue: QueuedStickerRequest[] = [];
   private activeControllers = new Map<string, AbortController>();
   private mediaConnRefreshInFlight = new WeakMap<WASocket, Promise<MediaConnInfo>>();
+  private mediaConnForceRefreshInFlight = new WeakMap<WASocket, Promise<MediaConnInfo>>();
   private recoveryTriggeredForSock = new WeakSet<WASocket>();
   private preferredUploadHost: string | null = null;
   private preferMmgDownloadUntil = 0;
@@ -520,6 +526,37 @@ class WhatsAppBotManager extends EventEmitter {
     this.consecutiveSendTimeouts = 0;
   }
 
+  private queueMessageReaction(
+    sock: WASocket,
+    jid: string,
+    msgKey: WAMessage['key'],
+    emoji: '🕒' | '⏳' | '✅' | '❌',
+    job?: QueuedStickerRequest,
+    skipIfFinished = false,
+  ): Promise<void> {
+    const prev = job?.reactChain ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        if (skipIfFinished && job?.reactFinished) return;
+        if (this.isIntentionalClose || this.sock !== sock) return;
+        try {
+          const r = await withTimeout(
+            sock.sendMessage(jid, { react: { text: emoji, key: msgKey } }),
+            8_000,
+            'react timeout',
+          );
+          this.rememberBotMessage(r?.key.id);
+        } catch {
+          // Reaction failures are non-fatal
+        }
+      });
+    if (job) {
+      job.reactChain = next;
+    }
+    return next;
+  }
+
   private recordSendTimeout(sock: WASocket, err: unknown): boolean {
     if (this.sock !== sock || this.isIntentionalClose || !this.hasRegisteredSession()) {
       return false;
@@ -548,7 +585,7 @@ class WhatsAppBotManager extends EventEmitter {
     ) {
       return;
     }
-    if (this.status !== 'connected') {
+    if (this.status !== 'connected' && !(forceFromWatchdog && this.status === 'error')) {
       return;
     }
 
@@ -567,6 +604,7 @@ class WhatsAppBotManager extends EventEmitter {
     this.recoveryTriggeredForSock.add(sock);
     this.lastRecoveryAt = now;
     this.status = 'connecting';
+    this.connectingStartedAt = now;
     this.emitUpdate();
     console.warn(
       `[FigZap Connection Filter] ${transportClosed ? 'WebSocket fechado' : 'Conexão sem resposta'}; reconectando sessão...`,
@@ -841,7 +879,61 @@ class WhatsAppBotManager extends EventEmitter {
     await this.startSocket({ mode: 'resume' });
   }
 
+  private startSupervisor(): void {
+    if (this.supervisorTimer) {
+      clearInterval(this.supervisorTimer);
+    }
+    this.supervisorTimer = setInterval(() => {
+      this.runSupervisorCheck();
+    }, SUPERVISOR_INTERVAL_MS);
+    this.supervisorTimer.unref();
+  }
+
+  private runSupervisorCheck(): void {
+    if (this.isIntentionalClose || this.pauseAutoRestore || this.sessionInvalidated) {
+      return;
+    }
+    if (!this.hasRegisteredSession()) {
+      return;
+    }
+    if ((this.status === 'disconnected' || this.status === 'error') && !this.reconnectTimer) {
+      console.warn(
+        `[FigZap Supervisor] Sessão salva encontrada em estado ${this.status}; retomando conexão automaticamente...`,
+      );
+      void this.startSocket({ mode: 'resume' });
+      return;
+    }
+    if (
+      this.status === 'connecting' &&
+      !this.reconnectTimer &&
+      this.connectingStartedAt > 0 &&
+      Date.now() - this.connectingStartedAt > CONNECTING_SUPERVISOR_MAX_MS
+    ) {
+      console.warn('[FigZap Supervisor] Conexão presa em connecting; reiniciando socket...');
+      void this.startSocket({ mode: 'resume' });
+      return;
+    }
+    if (this.status === 'connected' && (!this.sock || this.isTransportClosed(this.sock))) {
+      console.warn('[FigZap Supervisor] Sessão conectada com transporte fechado; recuperando...');
+      if (this.sock) {
+        this.recoverDeadSocket(this.sock, true);
+      } else {
+        void this.startSocket({ mode: 'resume' });
+      }
+    }
+  }
+
+  async shutdownForExit(): Promise<void> {
+    if (this.supervisorTimer) {
+      clearInterval(this.supervisorTimer);
+      this.supervisorTimer = null;
+    }
+    await this.closeCurrentSocketSilently(true, false);
+    await withTimeout(this.activeSaveCredsQueue, 2_000, 'saveCreds shutdown timeout').catch(() => {});
+  }
+
   async initOnBoot(): Promise<void> {
+    this.startSupervisor();
     if (this.hasRegisteredSession()) {
       this.pauseAutoRestore = false;
       this.sessionInvalidated = false;
@@ -1114,12 +1206,28 @@ class WhatsAppBotManager extends EventEmitter {
     this.isIntentionalClose = false;
     this.pairingRequestedForSocket = false;
     this.status = 'connecting';
+    this.connectingStartedAt = Date.now();
     this.lastError = null;
     if (options.mode === 'qr') {
       this.qrDataUrl = null;
       this.pairingCode = null;
     }
     this.emitUpdate();
+
+    if (options.mode === 'resume') {
+      this.clearConnectingTimer();
+      this.connectingTimer = setTimeout(() => {
+        if (
+          myGen === this.generation &&
+          !this.isIntentionalClose &&
+          this.status === 'connecting' &&
+          this.hasRegisteredSession()
+        ) {
+          console.warn('[FigZap] Conexão travada em connecting; reiniciando socket...');
+          void this.startSocket({ mode: 'resume' });
+        }
+      }, CONNECTING_STALL_TIMEOUT_MS);
+    }
 
     try {
       // Brief cooldown after tearing down a prior socket so WhatsApp closes it cleanly before we reconnect
@@ -1131,29 +1239,13 @@ class WhatsAppBotManager extends EventEmitter {
         if (myGen !== this.generation) return;
       }
 
-      await this.activeSaveCredsQueue.catch(() => {});
+      await withTimeout(this.activeSaveCredsQueue, 5_000, 'saveCreds timeout').catch(() => {});
       if (myGen !== this.generation) return;
 
       const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
       const version = await this.getBaileysVersion();
 
       if (myGen !== this.generation) return;
-
-      // Start stall guard only once setup is done so handshake gets full connectTimeoutMs + margin
-      if (options.mode === 'resume') {
-        this.clearConnectingTimer();
-        this.connectingTimer = setTimeout(() => {
-          if (
-            myGen === this.generation &&
-            !this.isIntentionalClose &&
-            this.status === 'connecting' &&
-            this.hasRegisteredSession()
-          ) {
-            console.warn('[FigZap] Conexão travada em connecting; reiniciando socket...');
-            void this.startSocket({ mode: 'resume' });
-          }
-        }, CONNECTING_STALL_TIMEOUT_MS);
-      }
 
       const sock = makeWASocket({
         version,
@@ -1198,7 +1290,12 @@ class WhatsAppBotManager extends EventEmitter {
       this.sock = sock;
 
       // Track any incoming frame/pong on the underlying Baileys WebSocket client
-      const wsEmitter = (sock as { ws?: { on?: (event: string, fn: () => void) => void } }).ws;
+      const wsEmitter = (sock as {
+        ws?: {
+          on?: (event: string, fn: () => void) => void;
+          once?: (event: string, fn: () => void) => void;
+        };
+      }).ws;
       const markAlive = () => {
         if (myGen !== this.generation) return;
         this.lastSocketActivityAt = Date.now();
@@ -1208,9 +1305,23 @@ class WhatsAppBotManager extends EventEmitter {
         markAlive();
         this.enableTcpKeepAlive(sock);
       };
+      const onWsClose = () => {
+        setTimeout(() => {
+          if (
+            myGen === this.generation &&
+            !this.isIntentionalClose &&
+            this.status === 'connected' &&
+            this.isTransportClosed(sock)
+          ) {
+            console.warn('[FigZap] WebSocket fechado sem evento close; recuperando...');
+            this.recoverDeadSocket(sock, true);
+          }
+        }, 3_000);
+      };
       wsEmitter?.on?.('frame', markAlive);
       wsEmitter?.on?.('pong', markAlive);
       wsEmitter?.on?.('open', onWsOpen);
+      wsEmitter?.once?.('close', onWsClose);
 
       sock.ev.on('creds.update', () => {
         this.lastSocketActivityAt = Date.now();
@@ -1353,35 +1464,33 @@ class WhatsAppBotManager extends EventEmitter {
           }
 
           if (statusCode === DisconnectReason.connectionReplaced) {
-            this.connectionReplacedCount += 1;
-            // Allow up to 3 recoveries with progressive backoff in case of transient edge overlaps or container handoffs
-            if (this.connectionReplacedCount <= 3 && this.hasRegisteredSession()) {
-              const backoffMs = [6_000, 12_000, 20_000][this.connectionReplacedCount - 1] ?? 20_000;
+            if (this.hasRegisteredSession()) {
+              this.connectionReplacedCount += 1;
+              const backoffMs =
+                this.connectionReplacedCount <= 4
+                  ? ([6_000, 12_000, 20_000, 35_000][this.connectionReplacedCount - 1] ?? 35_000)
+                  : 45_000;
               this.status = 'connecting';
-              this.lastError = null;
+              this.connectingStartedAt = Date.now();
+              this.lastError =
+                this.connectionReplacedCount <= 4
+                  ? null
+                  : 'Outra sessão assumiu o WhatsApp temporariamente. Tentando retomar automaticamente...';
               this.emitUpdate();
               this.clearReconnectTimer();
               this.reconnectTimer = setTimeout(() => {
+                this.reconnectTimer = null;
                 if (myGen === this.generation && !this.isIntentionalClose) {
                   void this.startSocket({ mode: 'resume' });
                 }
               }, backoffMs);
               return;
             }
-            // Repeated 440 means another instance/tab is actively competing; pause cleanly to avoid ping-pong loop
             this.clearQueue();
             this.sock = null;
-            this.reconnectAttempts = 0;
-            this.restartRequiredCount = 0;
-            this.badSessionCount = 0;
-            this.pauseAutoRestore = true;
             this.status = 'disconnected';
-            this.qrDataUrl = null;
-            this.pairingCode = null;
-            this.connectedPhone = null;
-            this.connectedName = null;
             this.lastError =
-              'Sessão assumida por outro aparelho ou outra aba/link do painel aberto no mesmo WhatsApp. Feche a outra instância e clique em Reconectar.';
+              'Sessão substituída durante o pareamento. Gere um novo QR Code ou código.';
             this.emitUpdate();
             return;
           }
@@ -1390,22 +1499,29 @@ class WhatsAppBotManager extends EventEmitter {
 
           if (statusCode === DisconnectReason.badSession) {
             this.badSessionCount += 1;
-            if (!hasSavedCreds || this.badSessionCount > MAX_BAD_SESSION_ATTEMPTS) {
+            if (!hasSavedCreds) {
               this.clearQueue();
               this.sock = null;
-              this.pauseAutoRestore = true;
               this.status = 'error';
               this.lastError =
-                'Sessão do WhatsApp corrompida (500). Faça um novo pareamento por QR Code ou código.';
+                'Erro ao iniciar sessão do WhatsApp (500). Faça um novo pareamento por QR Code ou código.';
               this.emitUpdate();
               return;
             }
+            const delayMs =
+              this.badSessionCount <= 6
+                ? Math.min(25_000, 3_500 * this.badSessionCount)
+                : 45_000;
             this.status = 'connecting';
-            this.lastError = null;
+            this.connectingStartedAt = Date.now();
+            this.lastError =
+              this.badSessionCount <= 4
+                ? null
+                : 'Instabilidade temporária nos servidores do WhatsApp (500). Reconectando automaticamente...';
             this.emitUpdate();
             this.clearReconnectTimer();
-            const delayMs = Math.min(20_000, 3_500 * this.badSessionCount);
             this.reconnectTimer = setTimeout(() => {
+              this.reconnectTimer = null;
               if (myGen === this.generation && !this.isIntentionalClose) {
                 void this.startSocket({ mode: this.pendingPairingPhone ? 'pairing' : 'resume' });
               }
@@ -1429,10 +1545,12 @@ class WhatsAppBotManager extends EventEmitter {
                 ? 600
                 : Math.min(15_000, 1500 * (this.restartRequiredCount - 3));
             this.status = 'connecting';
+            this.connectingStartedAt = Date.now();
             this.lastError = null;
             this.emitUpdate();
             this.clearReconnectTimer();
             this.reconnectTimer = setTimeout(() => {
+              this.reconnectTimer = null;
               if (myGen === this.generation && !this.isIntentionalClose) {
                 void this.startSocket({ mode: this.pendingPairingPhone ? 'pairing' : 'resume' });
               }
@@ -1455,10 +1573,12 @@ class WhatsAppBotManager extends EventEmitter {
           const cappedExponent = Math.min(this.reconnectAttempts - 1, 6);
           const delayMs = Math.min(15_000, Math.round(450 * Math.pow(1.6, cappedExponent)));
           this.status = 'connecting';
+          this.connectingStartedAt = Date.now();
           this.lastError = null;
           this.emitUpdate();
           this.clearReconnectTimer();
           this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
             if (myGen === this.generation && !this.isIntentionalClose) {
               void this.startSocket({ mode: this.pendingPairingPhone ? 'pairing' : 'resume' });
             }
@@ -1509,7 +1629,11 @@ class WhatsAppBotManager extends EventEmitter {
         this.lastSocketActivityAt = Date.now();
         this.groupMetadataCache.delete(event.id);
         if (event.action !== 'add') return;
-        await this.handleGroupMemberJoin(sock, event.id, event.participants);
+        try {
+          await this.handleGroupMemberJoin(sock, event.id, event.participants);
+        } catch (err) {
+          console.error('[FigZap] Erro inesperado ao enviar boas-vindas:', err);
+        }
       });
     } catch (err) {
       if (myGen !== this.generation) return;
@@ -1519,10 +1643,12 @@ class WhatsAppBotManager extends EventEmitter {
         this.reconnectAttempts += 1;
         const delayMs = Math.min(30_000, 3000 * Math.min(this.reconnectAttempts, 5));
         this.status = 'connecting';
+        this.connectingStartedAt = Date.now();
         this.lastError = null;
         this.emitUpdate();
         this.clearReconnectTimer();
         this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
           if (myGen === this.generation && !this.isIntentionalClose) {
             void this.startSocket({ mode: 'resume' });
           }
@@ -1602,7 +1728,7 @@ class WhatsAppBotManager extends EventEmitter {
     rawParticipants: Array<string | { id: string }>,
   ): Promise<void> {
     const config = configStore.getConfig();
-    if (!config.welcomeEnabled) return;
+    if (!config.welcomeEnabled || config.botPaused) return;
 
     const ownId = sock.user?.id ? jidNormalizedUser(sock.user.id) : null;
     const participantJids = rawParticipants
@@ -1770,6 +1896,11 @@ class WhatsAppBotManager extends EventEmitter {
     const text = extractTextFromMessage(content);
     const matchedCmd = this.matchCommand(text);
     if (!matchedCmd) return;
+
+    if (config.botPaused) {
+      console.log(`[FigZap] Comando "${matchedCmd}" ignorado (bot em descanso).`);
+      return;
+    }
 
     if (isGroup && !config.respondInGroups) {
       console.log(`[FigZap] Comando "${matchedCmd}" ignorado (respondInGroups=false).`);
@@ -2007,10 +2138,7 @@ class WhatsAppBotManager extends EventEmitter {
       this.waitingQueue.push(job);
       this.emitUpdate();
 
-      void sock
-        .sendMessage(jid, { react: { text: '🕒', key: msg.key } })
-        .then((r) => this.rememberBotMessage(r?.key.id))
-        .catch(() => {});
+      void this.queueMessageReaction(sock, jid, msg.key, '🕒', job, true);
     }
   }
 
@@ -2059,11 +2187,8 @@ class WhatsAppBotManager extends EventEmitter {
       const errMsg = err instanceof Error ? err.message : '';
       if ((timedOut || errMsg.includes('liberar a fila')) && this.sock === job.sock && !this.isIntentionalClose) {
         try {
-          await withTimeout(
-            job.sock.sendMessage(job.jid, { react: { text: '❌', key: job.msg.key } }),
-            8_000,
-            'react timeout',
-          );
+          job.reactFinished = true;
+          await this.queueMessageReaction(job.sock, job.jid, job.msg.key, '❌', job, false);
           const errReply = await withTimeout(
             job.sock.sendMessage(
               job.jid,
@@ -2129,10 +2254,7 @@ class WhatsAppBotManager extends EventEmitter {
     const config = configStore.getConfig();
 
     // Non-blocking feedback reaction & group metadata warmup while downloading/converting
-    void sock
-      .sendMessage(jid, { react: { text: '⏳', key: msg.key } })
-      .then((r) => this.rememberBotMessage(r?.key.id))
-      .catch(() => {});
+    void this.queueMessageReaction(sock, jid, msg.key, '⏳', job, true);
     if (jid.endsWith('@g.us')) {
       void this.getOrFetchGroupMetadata(sock, jid);
     }
@@ -2172,6 +2294,8 @@ class WhatsAppBotManager extends EventEmitter {
           );
           this.markSendSuccess();
           this.rememberBotMessage(sentAudio?.key.id, sentAudio?.message);
+          job.reactFinished = true;
+          void this.queueMessageReaction(sock, jid, msg.key, '✅', job, false);
           this.recordLog({
             id: logId,
             timestamp: new Date().toISOString(),
@@ -2226,6 +2350,8 @@ class WhatsAppBotManager extends EventEmitter {
             embeddedAudio.seconds || 5,
             msg,
           );
+          job.reactFinished = true;
+          void this.queueMessageReaction(sock, jid, msg.key, '✅', job, false);
           this.recordLog({
             id: logId,
             timestamp: new Date().toISOString(),
@@ -2248,6 +2374,8 @@ class WhatsAppBotManager extends EventEmitter {
             Boolean(stickerMsg?.isAnimated),
             msg,
           );
+          job.reactFinished = true;
+          void this.queueMessageReaction(sock, jid, msg.key, '✅', job, false);
           this.recordLog({
             id: logId,
             timestamp: new Date().toISOString(),
@@ -2312,6 +2440,8 @@ class WhatsAppBotManager extends EventEmitter {
         );
         this.markSendSuccess();
         this.rememberBotMessage(sentAudio?.key.id, sentAudio?.message);
+        job.reactFinished = true;
+        void this.queueMessageReaction(sock, jid, msg.key, '✅', job, false);
         this.recordLog({
           id: logId,
           timestamp: new Date().toISOString(),
@@ -2343,6 +2473,8 @@ class WhatsAppBotManager extends EventEmitter {
         if (signal.aborted || this.isIntentionalClose || this.sock !== sock) return;
 
         await this.sendPlainSticker(sock, jid, imgRes.webpBuffer, false, msg);
+        job.reactFinished = true;
+        void this.queueMessageReaction(sock, jid, msg.key, '✅', job, false);
 
         this.recordLog({
           id: logId,
@@ -2372,6 +2504,7 @@ class WhatsAppBotManager extends EventEmitter {
           extractAudio: shouldSendAudio,
           strictAudioProtection: strictAudio,
           generateMp3Preview: false,
+          stickerOnlyCommand: `${config.prefix || '!'}${config.cmdStickerOnly}`,
           signal,
         });
 
@@ -2399,6 +2532,8 @@ class WhatsAppBotManager extends EventEmitter {
           // Normal animated WebP sticker without audio (!fig on GIF/video)
           await this.sendPlainSticker(sock, jid, vidRes.webpBuffer, true, msg);
         }
+        job.reactFinished = true;
+        void this.queueMessageReaction(sock, jid, msg.key, '✅', job, false);
 
         this.recordLog({
           id: logId,
@@ -2516,11 +2651,8 @@ class WhatsAppBotManager extends EventEmitter {
       }
 
       try {
-        await withTimeout(
-          sock.sendMessage(jid, { react: { text: '❌', key: msg.key } }),
-          10_000,
-          'react timeout',
-        );
+        job.reactFinished = true;
+        await this.queueMessageReaction(sock, jid, msg.key, '❌', job, false);
         const errReply = await withTimeout(
           sock.sendMessage(
             jid,
@@ -2694,7 +2826,8 @@ class WhatsAppBotManager extends EventEmitter {
   }
 
   private async getMediaConnSafe(sock: WASocket, force = false): Promise<MediaConnInfo> {
-    const existing = this.mediaConnRefreshInFlight.get(sock);
+    const targetMap = force ? this.mediaConnForceRefreshInFlight : this.mediaConnRefreshInFlight;
+    const existing = targetMap.get(sock);
     if (existing) return existing;
 
     const promise = (async () => {
@@ -2726,10 +2859,10 @@ class WhatsAppBotManager extends EventEmitter {
       }
       return this.queryFreshMediaConn(sock);
     })().finally(() => {
-      this.mediaConnRefreshInFlight.delete(sock);
+      targetMap.delete(sock);
     });
 
-    this.mediaConnRefreshInFlight.set(sock, promise);
+    targetMap.set(sock, promise);
     return promise;
   }
 

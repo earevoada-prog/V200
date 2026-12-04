@@ -33,6 +33,7 @@ export const DEFAULT_BOT_CONFIG: BotConfig = {
   autoDownloadSocialLinks: false,
   welcomeEnabled: true,
   welcomeMessage: DEFAULT_WELCOME_MESSAGE,
+  botPaused: false,
 };
 
 interface PersistedCounters {
@@ -87,6 +88,7 @@ class ConfigStore {
           ...DEFAULT_BOT_CONFIG,
           ...(parsed.config || {}),
           autoDownloadSocialLinks: false,
+          botPaused: Boolean((parsed.config as Partial<BotConfig> | undefined)?.botPaused),
         };
         // Upgrade untouched legacy defaults from initial setup
         if (loadedCfg.cmdStickerAudio === 'fig' && loadedCfg.cmdStickerOnly === 'sofig') {
@@ -162,6 +164,10 @@ class ConfigStore {
       welcomeMessage:
         (partial.welcomeMessage ?? this.data.config.welcomeMessage).trim().slice(0, 1500) ||
         DEFAULT_WELCOME_MESSAGE,
+      botPaused:
+        typeof partial.botPaused === 'boolean'
+          ? partial.botPaused
+          : Boolean(this.data.config.botPaused),
     };
     this.save();
     return this.getConfig();

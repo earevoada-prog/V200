@@ -1,6 +1,8 @@
 import {
   Activity,
   Film,
+  Moon,
+  Power,
   QrCode,
   Settings2,
   UserPlus,
@@ -53,6 +55,7 @@ const INITIAL_SNAPSHOT: BotStateSnapshot = {
     welcomeEnabled: true,
     welcomeMessage:
       'Olá {membro}! Seja bem-vindo(a) ao grupo 👋\n\nAqui temos um bot automático de figurinhas. Veja o que cada comando faz:\n• !fig - Envie ou responda a uma foto ou GIF para criar uma figurinha normal (sem áudio).\n• !som - Envie um vídeo, marque um vídeo no grupo ou cole um link do TikTok, Instagram ou Twitter/X na frente para criar figurinha animada com áudio!',
+    botPaused: false,
   },
   logs: [],
   stats: {
@@ -120,14 +123,25 @@ function getStatusInfo(state: BotStateSnapshot): {
   detail: string;
   tone: string;
   isOnline: boolean;
+  isPaused: boolean;
 } {
   switch (state.status) {
     case 'connected':
+      if (state.config.botPaused) {
+        return {
+          label: 'Em descanso',
+          detail: state.connectedPhone || 'WhatsApp conectado',
+          tone: 'text-amber-700',
+          isOnline: false,
+          isPaused: true,
+        };
+      }
       return {
         label: 'Bot Online',
         detail: state.connectedPhone || 'Sessão ativa',
         tone: 'text-emerald-700',
         isOnline: true,
+        isPaused: false,
       };
     case 'connecting':
       return {
@@ -135,6 +149,7 @@ function getStatusInfo(state: BotStateSnapshot): {
         detail: 'Abrindo sessão',
         tone: 'text-amber-700',
         isOnline: false,
+        isPaused: false,
       };
     case 'qr_ready':
       return {
@@ -142,6 +157,7 @@ function getStatusInfo(state: BotStateSnapshot): {
         detail: 'Aguardando QR Code',
         tone: 'text-amber-700',
         isOnline: false,
+        isPaused: false,
       };
     case 'pairing_ready':
       return {
@@ -149,6 +165,7 @@ function getStatusInfo(state: BotStateSnapshot): {
         detail: `Código ${state.pairingPhone || ''}`,
         tone: 'text-amber-700',
         isOnline: false,
+        isPaused: false,
       };
     case 'error':
       return {
@@ -156,6 +173,7 @@ function getStatusInfo(state: BotStateSnapshot): {
         detail: 'Erro na conexão',
         tone: 'text-red-700',
         isOnline: false,
+        isPaused: false,
       };
     default:
       return {
@@ -163,6 +181,7 @@ function getStatusInfo(state: BotStateSnapshot): {
         detail: 'Desconectado',
         tone: 'text-slate-600',
         isOnline: false,
+        isPaused: false,
       };
   }
 }
@@ -320,6 +339,7 @@ export default function App() {
   const [savedSession, setSavedSession] = useState<SavedLocalSession | null>(() =>
     readLocalStorageBackup(),
   );
+  const [togglingBotPower, setTogglingBotPower] = useState(false);
   const autoRestoreInFlightRef = useRef(false);
   const lastAutoRestoreAttemptRef = useRef(0);
 
@@ -343,7 +363,7 @@ export default function App() {
     const maybeAutoRestore = async (snapshot: BotStateSnapshot) => {
       latestSnapshot = snapshot;
       if (!active || !snapshot || !snapshot.config) return;
-      if (snapshot.status !== 'disconnected') return;
+      if (snapshot.status !== 'disconnected' && snapshot.status !== 'error') return;
       if (snapshot.hasDiskSession || snapshot.pauseAutoRestore || snapshot.sessionInvalidated) {
         return;
       }
@@ -373,7 +393,7 @@ export default function App() {
         if (restoreResp.ok) {
           const restored = (await restoreResp.json()) as { state?: BotStateSnapshot };
           if (active && restored.state) setBotState(restored.state);
-        } else if (restoreResp.status >= 500) {
+        } else {
           shouldScheduleRetry = true;
         }
       } catch {
@@ -386,7 +406,7 @@ export default function App() {
             if (active && latestSnapshot) {
               void maybeAutoRestore(latestSnapshot);
             }
-          }, 4_000);
+          }, 5_000);
         }
       }
     };
@@ -681,6 +701,17 @@ export default function App() {
     }
   }
 
+  async function handleToggleBotPower() {
+    setTogglingBotPower(true);
+    try {
+      await handleSaveConfig({ botPaused: !botState.config.botPaused });
+    } catch (err) {
+      console.warn('Falha ao alternar modo de descanso do bot:', err);
+    } finally {
+      setTogglingBotPower(false);
+    }
+  }
+
   async function handleClearLogs() {
     const resp = await fetch('/api/logs', { method: 'DELETE' });
     if (resp.ok) {
@@ -742,16 +773,36 @@ export default function App() {
         </nav>
 
         <div className="border-t border-slate-200 p-4 space-y-3 text-xs">
-          <div className="space-y-1">
-            <div className={`flex items-center gap-1.5 font-semibold ${statusInfo.tone}`}>
-              {statusInfo.isOnline ? (
-                <Wifi className="h-3.5 w-3.5 shrink-0" />
-              ) : (
-                <WifiOff className="h-3.5 w-3.5 shrink-0" />
-              )}
-              <span>{statusInfo.label}</span>
+          <div className="space-y-2">
+            <div className="space-y-1">
+              <div className={`flex items-center gap-1.5 font-semibold ${statusInfo.tone}`}>
+                {statusInfo.isPaused ? (
+                  <Moon className="h-3.5 w-3.5 shrink-0" />
+                ) : statusInfo.isOnline ? (
+                  <Wifi className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <WifiOff className="h-3.5 w-3.5 shrink-0" />
+                )}
+                <span>{statusInfo.label}</span>
+              </div>
+              <p className="font-mono text-slate-500 tabular-nums truncate">{statusInfo.detail}</p>
             </div>
-            <p className="font-mono text-slate-500 tabular-nums truncate">{statusInfo.detail}</p>
+
+            {botState.status === 'connected' && (
+              <button
+                type="button"
+                onClick={() => void handleToggleBotPower()}
+                disabled={togglingBotPower}
+                className={`flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer ${
+                  botState.config.botPaused
+                    ? 'bg-emerald-700 text-white hover:bg-emerald-800'
+                    : 'border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                }`}
+              >
+                <Power className="h-3.5 w-3.5 shrink-0" />
+                <span>{botState.config.botPaused ? 'Ligar bot' : 'Desligar (descanso)'}</span>
+              </button>
+            )}
           </div>
 
           <div className="border-t border-slate-200 pt-3 space-y-1">
@@ -765,7 +816,7 @@ export default function App() {
       {/* Main Content Shell */}
       <div className="flex flex-1 flex-col min-w-0">
         {/* Top Bar Contract: Compact on mobile, 3-zone header on desktop */}
-        <header className="flex h-14 lg:h-16 items-center justify-between gap-4 sm:gap-8 border-b border-slate-200 bg-white px-4 sm:px-8">
+        <header className="flex h-14 lg:h-16 items-center justify-between gap-2 sm:gap-8 border-b border-slate-200 bg-white px-3 sm:px-8">
           <div className="flex items-center gap-2 min-w-0">
             <span className="font-display text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 lg:hidden">
               FigZap Studio
@@ -781,11 +832,13 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-3 sm:gap-6 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-4 shrink-0">
             <div
               className={`inline-flex items-center gap-1.5 text-xs font-semibold tabular-nums whitespace-nowrap ${statusInfo.tone}`}
             >
-              {statusInfo.isOnline ? (
+              {statusInfo.isPaused ? (
+                <Moon className="h-3.5 w-3.5 shrink-0" />
+              ) : statusInfo.isOnline ? (
                 <Wifi className="h-3.5 w-3.5 shrink-0" />
               ) : (
                 <WifiOff className="h-3.5 w-3.5 shrink-0" />
@@ -798,6 +851,27 @@ export default function App() {
                 {statusInfo.detail}
               </span>
             </div>
+
+            {botState.status === 'connected' && (
+              <button
+                type="button"
+                onClick={() => void handleToggleBotPower()}
+                disabled={togglingBotPower}
+                title={
+                  botState.config.botPaused
+                    ? 'Ligar respostas do bot sem reconectar WhatsApp'
+                    : 'Colocar bot em descanso sem sair do WhatsApp'
+                }
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer ${
+                  botState.config.botPaused
+                    ? 'bg-emerald-700 text-white hover:bg-emerald-800'
+                    : 'border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                }`}
+              >
+                <Power className="h-3.5 w-3.5 shrink-0" />
+                <span>{botState.config.botPaused ? 'Ligar bot' : 'Desligar'}</span>
+              </button>
+            )}
 
             {activeSection === 'studio' ? (
               <button
@@ -889,6 +963,8 @@ export default function App() {
                 onRestoreSavedSession={handleRestoreSavedSession}
                 onReconnect={handleReconnect}
                 onSaveConfig={handleSaveConfig}
+                onToggleBotPower={handleToggleBotPower}
+                togglingBotPower={togglingBotPower}
                 onNavigateStudio={() => setActiveSection('studio')}
                 onNavigateWelcome={() => setActiveSection('welcome')}
               />

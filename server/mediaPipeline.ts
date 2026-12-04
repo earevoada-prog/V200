@@ -84,6 +84,7 @@ export interface VideoPipelineOptions extends StickerMetadataOptions {
   extractAudio: boolean;
   strictAudioProtection?: boolean;
   generateMp3Preview?: boolean;
+  stickerOnlyCommand?: string;
   signal?: AbortSignal;
 }
 
@@ -310,20 +311,24 @@ export async function imageToWebpSticker(
   ext: string,
   options: StickerMetadataOptions & { cropSquare?: boolean; signal?: AbortSignal },
 ): Promise<{ webpBuffer: Buffer; webpSizeKb: number }> {
-  // Fast path: if input is already a WebP (including animated stickers), inject EXIF directly
-  if (ext.toLowerCase() === 'webp' && inputBuffer.length <= 512 * 1024) {
+  // Fast path: only bypass FFmpeg when input is already a 512x512 sticker WebP under WhatsApp's 480 KB cap
+  if (ext.toLowerCase() === 'webp' && inputBuffer.length <= MAX_STICKER_BYTES) {
     try {
       const img = new webp.Image();
       await img.load(inputBuffer);
-      img.exif = createWhatsAppExif(options);
-      const saved = await img.save(null);
-      const webpBuffer = Buffer.isBuffer(saved) ? saved : Buffer.from(saved);
-      return {
-        webpBuffer,
-        webpSizeKb: Math.max(1, Math.round(webpBuffer.length / 1024)),
-      };
+      if (img.width === 512 && img.height === 512) {
+        img.exif = createWhatsAppExif(options);
+        const saved = await img.save(null);
+        const webpBuffer = Buffer.isBuffer(saved) ? saved : Buffer.from(saved);
+        if (webpBuffer.length <= MAX_STICKER_BYTES) {
+          return {
+            webpBuffer,
+            webpSizeKb: Math.max(1, Math.round(webpBuffer.length / 1024)),
+          };
+        }
+      }
     } catch {
-      // Fall through to FFmpeg if container needs re-encoding
+      // Fall through to FFmpeg if container needs resizing or re-encoding
     }
   }
 
@@ -527,7 +532,7 @@ export async function videoToStickerAndAudio(
       const wantAudio = options.extractAudio && probe.hasAudio;
       if (options.extractAudio && options.strictAudioProtection && !probe.hasAudio) {
         throw new Error(
-          'Este vídeo ou GIF não possui faixa de áudio. Envie um vídeo com som ou use o comando !fig para figurinha sem áudio.',
+          `Este vídeo ou GIF não possui faixa de áudio. Envie um vídeo com som ou use o comando ${options.stickerOnlyCommand || '!fig'} para figurinha sem áudio.`,
         );
       }
 
@@ -634,7 +639,7 @@ export async function videoToStickerAndAudio(
           if (webpCand && webpCand.length > 256) {
             chosenWebpBuffer = webpCand;
           }
-          if (oggCand !== null) {
+          if (oggCand && oggCand.length > 256) {
             audioExtractedInCombinedPass = true;
           }
           if (mp3Cand) {
@@ -771,7 +776,7 @@ export async function videoToStickerAndAudio(
           (!Number.isFinite(detectedMaxDb) || detectedMaxDb <= -80)
         ) {
           throw new Error(
-            'Camada de proteção de áudio: a faixa de áudio deste vídeo está muda/silenciosa. Envie um vídeo com som audível ou use !fig.',
+            `Camada de proteção de áudio: a faixa de áudio deste vídeo está muda/silenciosa. Envie um vídeo com som audível ou use ${options.stickerOnlyCommand || '!fig'}.`,
           );
         }
 

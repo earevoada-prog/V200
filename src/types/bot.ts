@@ -26,6 +26,7 @@ export interface BotConfig {
   autoDownloadSocialLinks: boolean;
   welcomeEnabled: boolean;
   welcomeMessage: string;
+  botPaused: boolean;
 }
 
 export interface ConversionLogItem {

@@ -1,5 +1,7 @@
 declare module 'node-webpmux' {
   class WebpImage {
+    readonly width: number;
+    readonly height: number;
     exif: Buffer | null;
     load(file: string | Buffer): Promise<void>;
     save(path: string | null): Promise<Buffer>;

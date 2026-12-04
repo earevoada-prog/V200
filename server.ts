@@ -695,4 +695,24 @@ process.on('uncaughtException', (err, origin) => {
   console.error(`[FigZap] Uncaught exception prevented crash (${origin}):`, err);
 });
 
+let shuttingDown = false;
+async function handleGracefulShutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[FigZap] Encerrando socket WhatsApp com segurança (${signal})...`);
+  try {
+    await whatsappManager.shutdownForExit();
+  } catch {
+    // ignore shutdown errors
+  }
+  process.exit(0);
+}
+
+process.once('SIGTERM', () => {
+  void handleGracefulShutdown('SIGTERM');
+});
+process.once('SIGINT', () => {
+  void handleGracefulShutdown('SIGINT');
+});
+
 void startServer();
