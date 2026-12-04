@@ -405,6 +405,7 @@ class WhatsAppBotManager extends EventEmitter {
       authSyncVersion: this.authSyncVersion,
       pauseAutoRestore: this.pauseAutoRestore,
       sessionInvalidated: this.sessionInvalidated,
+      lastClearedAt: configStore.getLastClearedAt(),
       config: configStore.getConfig(),
       logs: configStore.getLogs(),
       stats: configStore.getStats(),

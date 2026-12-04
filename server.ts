@@ -184,15 +184,27 @@ async function startServer(): Promise<void> {
     res.json({
       ...bundle,
       config: configStore.getConfig(),
+      stats: configStore.getStats(),
+      logs: configStore.getLogs(),
       savedAt: new Date().toISOString(),
     });
   });
 
   app.post('/api/whatsapp/session-restore', async (req, res) => {
     try {
-      const { files, config: savedConfig, force } = (req.body || {}) as {
+      const {
+        files,
+        config: savedConfig,
+        stats: savedStats,
+        logs: savedLogs,
+        savedAt,
+        force,
+      } = (req.body || {}) as {
         files?: Record<string, string>;
         config?: Partial<BotConfig>;
+        stats?: Partial<BotStateSnapshot['stats']>;
+        logs?: BotStateSnapshot['logs'];
+        savedAt?: string;
         force?: boolean;
       };
       if (!files || typeof files !== 'object') {
@@ -200,6 +212,9 @@ async function startServer(): Promise<void> {
         return;
       }
       const current = whatsappManager.getSnapshot();
+      if (savedStats || savedLogs) {
+        configStore.restoreMetricsBackup({ stats: savedStats, logs: savedLogs, savedAt });
+      }
       if (
         !force &&
         (current.status === 'connected' ||
@@ -209,7 +224,7 @@ async function startServer(): Promise<void> {
           current.hasDiskSession ||
           current.pauseAutoRestore)
       ) {
-        res.json({ ok: true, skipped: true, state: current });
+        res.json({ ok: true, skipped: true, state: whatsappManager.getSnapshot() });
         return;
       }
       if (savedConfig && typeof savedConfig === 'object' && !current.hasDiskSession) {
@@ -220,6 +235,43 @@ async function startServer(): Promise<void> {
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Falha ao restaurar sessão salva.',
+      });
+    }
+  });
+
+  app.post('/api/bot/metrics-restore', (req, res) => {
+    try {
+      const { stats, logs, config: savedConfig, savedAt } = (req.body || {}) as {
+        stats?: Partial<BotStateSnapshot['stats']>;
+        logs?: BotStateSnapshot['logs'];
+        config?: Partial<BotConfig>;
+        savedAt?: string;
+      };
+      const hadMetricsBefore = configStore.hasAnyMetrics();
+      const result = configStore.restoreMetricsBackup({ stats, logs, savedAt });
+      let configRestored = false;
+      if (
+        !hadMetricsBefore &&
+        result.restored &&
+        savedConfig &&
+        typeof savedConfig === 'object' &&
+        !whatsappManager.hasRegisteredSession()
+      ) {
+        configStore.updateConfig(savedConfig);
+        configRestored = true;
+      }
+      if (result.restored || configRestored) {
+        whatsappManager.emitUpdate();
+      }
+      res.json({
+        ok: true,
+        restored: result.restored,
+        cleared: Boolean(result.cleared),
+        state: whatsappManager.getSnapshot(),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Falha ao restaurar métricas salvas.',
       });
     }
   });

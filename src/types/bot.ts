@@ -81,6 +81,7 @@ export interface BotStateSnapshot {
   authSyncVersion?: number;
   pauseAutoRestore?: boolean;
   sessionInvalidated?: boolean;
+  lastClearedAt?: string | null;
   config: BotConfig;
   logs: ConversionLogItem[];
   stats: BotStats;

@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { ConnectionPanel } from './components/ConnectionPanel.tsx';
-import type { BotConfig, BotStateSnapshot } from './types/bot.ts';
+import type { BotConfig, BotStateSnapshot, BotStats, ConversionLogItem } from './types/bot.ts';
 
 const CommandsSettings = lazy(() =>
   import('./components/CommandsSettings.tsx').then((m) => ({ default: m.CommandsSettings })),
@@ -187,17 +187,38 @@ function getStatusInfo(state: BotStateSnapshot): {
 }
 
 const SESSION_STORAGE_KEY = 'figzap_wa_session_backup';
+const METRICS_STORAGE_KEY = 'figzap_metrics_backup';
 const AUTO_RESTORE_PAUSED_KEY = 'figzap_auto_restore_paused';
 const IDB_NAME = 'figzap_session_db';
 const IDB_STORE = 'backups';
 const IDB_KEY = 'wa_session';
+const IDB_METRICS_KEY = 'metrics_backup';
 
 export interface SavedLocalSession {
   files: Record<string, string>;
   config?: BotConfig;
+  stats?: BotStats;
+  logs?: ConversionLogItem[];
   phone: string | null;
   name: string | null;
   savedAt: string;
+}
+
+export interface SavedMetricsBackup {
+  stats: BotStats;
+  logs: ConversionLogItem[];
+  config?: BotConfig;
+  savedAt: string;
+}
+
+function getMetricsScore(stats?: Partial<BotStats> | null, logs?: ConversionLogItem[] | null): number {
+  const s = stats || {};
+  return (
+    (Number(s.totalWithAudio) || 0) +
+    (Number(s.totalWithoutAudio) || 0) +
+    (Number(s.totalErrors) || 0) +
+    (Array.isArray(logs) ? logs.length : 0)
+  );
 }
 
 function readLocalStorageBackup(): SavedLocalSession | null {
@@ -212,6 +233,32 @@ function readLocalStorageBackup(): SavedLocalSession | null {
     // ignore storage errors
   }
   return null;
+}
+
+function readLocalMetricsBackup(): SavedMetricsBackup | null {
+  try {
+    const raw = localStorage.getItem(METRICS_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SavedMetricsBackup;
+    if (parsed && parsed.stats && Array.isArray(parsed.logs)) {
+      return parsed;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function buildInitialSnapshot(): BotStateSnapshot {
+  const cachedMetrics = readLocalMetricsBackup();
+  const cachedSession = readLocalStorageBackup();
+  const cachedConfig = cachedMetrics?.config || cachedSession?.config;
+  return {
+    ...INITIAL_SNAPSHOT,
+    config: cachedConfig ? { ...INITIAL_SNAPSHOT.config, ...cachedConfig } : INITIAL_SNAPSHOT.config,
+    stats: cachedMetrics?.stats ? { ...INITIAL_SNAPSHOT.stats, ...cachedMetrics.stats } : INITIAL_SNAPSHOT.stats,
+    logs: Array.isArray(cachedMetrics?.logs) ? cachedMetrics.logs : INITIAL_SNAPSHOT.logs,
+  };
 }
 
 let cachedIdbPromise: Promise<IDBDatabase | null> | null = null;
@@ -333,15 +380,85 @@ async function clearSavedSessionAsync(): Promise<void> {
   }
 }
 
+async function readSavedMetricsAsync(): Promise<SavedMetricsBackup | null> {
+  const db = await openSessionIdb();
+  if (db) {
+    const fromIdb = await new Promise<SavedMetricsBackup | null>((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const store = tx.objectStore(IDB_STORE);
+        const getReq = store.get(IDB_METRICS_KEY);
+        getReq.onsuccess = () => {
+          const val = getReq.result as SavedMetricsBackup | undefined;
+          resolve(val && val.stats && Array.isArray(val.logs) ? val : null);
+        };
+        getReq.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    if (fromIdb) return fromIdb;
+  }
+  return readLocalMetricsBackup();
+}
+
+async function writeSavedMetricsAsync(backup: SavedMetricsBackup): Promise<void> {
+  const db = await openSessionIdb();
+  if (db) {
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).put(backup, IDB_METRICS_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+  try {
+    const serialized = JSON.stringify(backup);
+    if (serialized.length < 2_500_000) {
+      localStorage.setItem(METRICS_STORAGE_KEY, serialized);
+    }
+  } catch {
+    // ignore localStorage quota errors; IndexedDB already persists full backup
+  }
+}
+
+async function clearSavedMetricsAsync(): Promise<void> {
+  try {
+    localStorage.removeItem(METRICS_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+  const db = await openSessionIdb();
+  if (db) {
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).delete(IDB_METRICS_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+}
+
 export default function App() {
   const [activeSection, setActiveSection] = useState<ActiveSection>('connection');
-  const [botState, setBotState] = useState<BotStateSnapshot>(INITIAL_SNAPSHOT);
+  const [botState, setBotState] = useState<BotStateSnapshot>(() => buildInitialSnapshot());
   const [savedSession, setSavedSession] = useState<SavedLocalSession | null>(() =>
     readLocalStorageBackup(),
   );
   const [togglingBotPower, setTogglingBotPower] = useState(false);
   const autoRestoreInFlightRef = useRef(false);
   const lastAutoRestoreAttemptRef = useRef(0);
+  const metricsRestoreInFlightRef = useRef(false);
+  const lastMetricsRestoreAttemptRef = useRef(0);
+  const serverStateSyncedRef = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -411,13 +528,88 @@ export default function App() {
       }
     };
 
+    const maybeAutoRestoreMetrics = async (snapshot: BotStateSnapshot) => {
+      if (!active || !snapshot || !snapshot.config) return;
+      const cached = await readSavedMetricsAsync();
+      if (!active || !cached) return;
+
+      if (snapshot.lastClearedAt && (!cached.savedAt || cached.savedAt <= snapshot.lastClearedAt)) {
+        await clearSavedMetricsAsync();
+        return;
+      }
+
+      const serverScore = getMetricsScore(snapshot.stats, snapshot.logs);
+      const cachedScore = getMetricsScore(cached.stats, cached.logs);
+      if (cachedScore === 0 || serverScore >= cachedScore) {
+        return;
+      }
+
+      const now = Date.now();
+      if (metricsRestoreInFlightRef.current || now - lastMetricsRestoreAttemptRef.current < 4_000) {
+        return;
+      }
+
+      metricsRestoreInFlightRef.current = true;
+      lastMetricsRestoreAttemptRef.current = now;
+      try {
+        const resp = await fetch('/api/bot/metrics-restore', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            stats: cached.stats,
+            logs: cached.logs,
+            config: cached.config,
+            savedAt: cached.savedAt,
+          }),
+        });
+        if (!resp.ok || !active) return;
+        const result = (await resp.json()) as {
+          cleared?: boolean;
+          state?: BotStateSnapshot;
+        };
+        if (result.cleared) {
+          await clearSavedMetricsAsync();
+        }
+        if (active && result.state) {
+          setBotState(result.state);
+        }
+      } catch {
+        // ignore network hiccup; next refresh/SSE tick will retry
+      } finally {
+        metricsRestoreInFlightRef.current = false;
+      }
+    };
+
+    const applyServerSnapshot = async (data: BotStateSnapshot) => {
+      if (!active || !data || !data.config) return;
+      serverStateSyncedRef.current = true;
+
+      const localMetrics = readLocalMetricsBackup();
+      const serverScore = getMetricsScore(data.stats, data.logs);
+      const localScore = localMetrics ? getMetricsScore(localMetrics.stats, localMetrics.logs) : 0;
+      const clearedByServer = Boolean(
+        data.lastClearedAt && (!localMetrics?.savedAt || localMetrics.savedAt <= data.lastClearedAt),
+      );
+
+      if (localMetrics && !clearedByServer && localScore > serverScore) {
+        // Keep local metrics visible seamlessly while syncing them back to the server
+        setBotState({
+          ...data,
+          stats: localMetrics.stats,
+          logs: localMetrics.logs,
+        });
+      } else {
+        setBotState(data);
+      }
+
+      await Promise.all([maybeAutoRestoreMetrics(data), maybeAutoRestore(data)]);
+    };
+
     const refreshState = () => {
       fetch('/api/whatsapp/state')
         .then((res) => res.json())
         .then(async (data: BotStateSnapshot) => {
-          if (!active || !data || !data.config) return;
-          setBotState(data);
-          await maybeAutoRestore(data);
+          await applyServerSnapshot(data);
         })
         .catch(() => {
           // ignore fetch error, SSE will recover
@@ -444,10 +636,7 @@ export default function App() {
         lastSseActivityAt = Date.now();
         try {
           const parsed = JSON.parse(event.data) as BotStateSnapshot;
-          if (active && parsed && parsed.config) {
-            setBotState(parsed);
-            void maybeAutoRestore(parsed);
-          }
+          void applyServerSnapshot(parsed);
         } catch {
           // ignore malformed sse payload
         }
@@ -596,6 +785,20 @@ export default function App() {
     };
   }, [botState.status, botState.connectedPhone, botState.authSyncVersion]);
 
+  // Persist metrics, logs, and config locally in IndexedDB/localStorage so updates/restarts never wipe them
+  useEffect(() => {
+    if (!serverStateSyncedRef.current) return;
+    const score = getMetricsScore(botState.stats, botState.logs);
+    if (score === 0) return;
+
+    void writeSavedMetricsAsync({
+      stats: botState.stats,
+      logs: botState.logs,
+      config: botState.config,
+      savedAt: new Date().toISOString(),
+    });
+  }, [botState.stats, botState.logs, botState.config]);
+
   async function handleStartQr() {
     localStorage.removeItem(AUTO_RESTORE_PAUSED_KEY);
     const resp = await fetch('/api/whatsapp/connect/qr', { method: 'POST' });
@@ -649,7 +852,14 @@ export default function App() {
     const resp = await fetch('/api/whatsapp/session-restore', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ files: target.files, config: target.config, force: true }),
+      body: JSON.stringify({
+        files: target.files,
+        config: target.config,
+        stats: target.stats,
+        logs: target.logs,
+        savedAt: target.savedAt,
+        force: true,
+      }),
     });
     const data = (await resp.json()) as { error?: string; state?: BotStateSnapshot };
     if (!resp.ok) {
@@ -715,9 +925,21 @@ export default function App() {
   async function handleClearLogs() {
     const resp = await fetch('/api/logs', { method: 'DELETE' });
     if (resp.ok) {
+      await clearSavedMetricsAsync();
+      if (savedSession) {
+        const cleanedSession: SavedLocalSession = {
+          ...savedSession,
+          stats: undefined,
+          logs: undefined,
+          savedAt: new Date().toISOString(),
+        };
+        setSavedSession(cleanedSession);
+        void writeSavedSessionAsync(cleanedSession);
+      }
       setBotState((prev) => ({
         ...prev,
         logs: [],
+        lastClearedAt: new Date().toISOString(),
         stats: {
           totalStickers: 0,
           totalWithAudio: 0,

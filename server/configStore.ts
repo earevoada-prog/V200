@@ -46,6 +46,7 @@ interface PersistedStore {
   config: BotConfig;
   logs: ConversionLogItem[];
   counters: PersistedCounters;
+  lastClearedAt?: string | null;
 }
 
 function ensureDirs(): void {
@@ -116,6 +117,7 @@ class ConfigStore {
           config: loadedCfg,
           logs,
           counters,
+          lastClearedAt: typeof parsed.lastClearedAt === 'string' ? parsed.lastClearedAt : null,
         };
       }
     } catch {
@@ -125,6 +127,7 @@ class ConfigStore {
       config: { ...DEFAULT_BOT_CONFIG },
       logs: [],
       counters: { totalWithAudio: 0, totalWithoutAudio: 0, totalErrors: 0 },
+      lastClearedAt: null,
     };
   }
 
@@ -197,7 +200,105 @@ class ConfigStore {
   clearLogs(): void {
     this.data.logs = [];
     this.data.counters = { totalWithAudio: 0, totalWithoutAudio: 0, totalErrors: 0 };
+    this.data.lastClearedAt = new Date().toISOString();
     this.save();
+  }
+
+  getLastClearedAt(): string | null {
+    return this.data.lastClearedAt ?? null;
+  }
+
+  hasAnyMetrics(): boolean {
+    const { totalWithAudio, totalWithoutAudio, totalErrors } = this.data.counters;
+    return totalWithAudio + totalWithoutAudio + totalErrors + this.data.logs.length > 0;
+  }
+
+  restoreMetricsBackup(payload: {
+    stats?: Partial<BotStats>;
+    logs?: ConversionLogItem[];
+    savedAt?: string;
+  }): { restored: boolean; cleared?: boolean } {
+    if (
+      this.data.lastClearedAt &&
+      (!payload.savedAt || payload.savedAt <= this.data.lastClearedAt)
+    ) {
+      return { restored: false, cleared: true };
+    }
+
+    const incomingLogs = Array.isArray(payload.logs)
+      ? payload.logs
+          .filter(
+            (item): item is ConversionLogItem =>
+              Boolean(item) &&
+              typeof item === 'object' &&
+              typeof item.id === 'string' &&
+              typeof item.timestamp === 'string' &&
+              typeof item.command === 'string' &&
+              (item.status === 'success' || item.status === 'error'),
+          )
+          .slice(0, 100)
+      : [];
+
+    const stickerLogs = incomingLogs.filter(
+      (item) => item.status === 'success' && item.command !== 'Boas-vindas',
+    );
+    const derivedWithAudio = stickerLogs.filter((item) => item.hasAudio).length;
+    const derivedWithoutAudio = stickerLogs.filter((item) => !item.hasAudio).length;
+    const derivedErrors = incomingLogs.filter((item) => item.status === 'error').length;
+
+    const toNonNegInt = (val: unknown, fallback: number): number =>
+      typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.floor(val) : fallback;
+
+    const incomingCounters: PersistedCounters = {
+      totalWithAudio: Math.max(toNonNegInt(payload.stats?.totalWithAudio, derivedWithAudio), derivedWithAudio),
+      totalWithoutAudio: Math.max(
+        toNonNegInt(payload.stats?.totalWithoutAudio, derivedWithoutAudio),
+        derivedWithoutAudio,
+      ),
+      totalErrors: Math.max(toNonNegInt(payload.stats?.totalErrors, derivedErrors), derivedErrors),
+    };
+
+    const incomingScore =
+      incomingCounters.totalWithAudio +
+      incomingCounters.totalWithoutAudio +
+      incomingCounters.totalErrors +
+      incomingLogs.length;
+
+    const serverScore =
+      this.data.counters.totalWithAudio +
+      this.data.counters.totalWithoutAudio +
+      this.data.counters.totalErrors +
+      this.data.logs.length;
+
+    if (incomingScore === 0 || serverScore >= incomingScore) {
+      return { restored: false };
+    }
+
+    if (serverScore === 0) {
+      this.data.counters = incomingCounters;
+      this.data.logs = incomingLogs;
+    } else {
+      const mergedById = new Map<string, ConversionLogItem>();
+      for (const item of [...this.data.logs, ...incomingLogs]) {
+        if (!mergedById.has(item.id)) {
+          mergedById.set(item.id, item);
+        }
+      }
+      this.data.logs = Array.from(mergedById.values())
+        .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+        .slice(0, 100);
+      this.data.counters = {
+        totalWithAudio: Math.max(this.data.counters.totalWithAudio, incomingCounters.totalWithAudio),
+        totalWithoutAudio: Math.max(
+          this.data.counters.totalWithoutAudio,
+          incomingCounters.totalWithoutAudio,
+        ),
+        totalErrors: Math.max(this.data.counters.totalErrors, incomingCounters.totalErrors),
+      };
+    }
+
+    this.save();
+    return { restored: true };
   }
 
   getStats(): BotStats {
