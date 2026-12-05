@@ -320,6 +320,7 @@ async function startServer(): Promise<void> {
 
       const webpFile = `${previewId}.webp`;
       await fs.promises.writeFile(path.join(PREVIEWS_DIR, webpFile), imgRes.webpBuffer);
+      const effectiveType = imgRes.isAnimated ? 'video' : 'image';
 
       whatsappManager.recordLog({
         id: crypto.randomUUID(),
@@ -328,7 +329,7 @@ async function startServer(): Promise<void> {
         platform: params.platform,
         sender: 'Estúdio Web',
         command: params.commandLabel,
-        mediaType: 'image',
+        mediaType: effectiveType,
         durationSec: 0,
         hasAudio: false,
         webpSizeKb: imgRes.webpSizeKb,
@@ -342,7 +343,7 @@ async function startServer(): Promise<void> {
         webpUrl: `/api/previews/${webpFile}`,
         oggUrl: null,
         mp3Url: null,
-        mediaType: 'image',
+        mediaType: effectiveType,
         platform: params.platform,
         packName: params.packName,
         authorName: params.authorName,

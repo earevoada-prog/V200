@@ -24,5 +24,6 @@
     "totalWithAudio": 0,
     "totalWithoutAudio": 0,
     "totalErrors": 0
-  }
+  },
+  "lastClearedAt": null
 }

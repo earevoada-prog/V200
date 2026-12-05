@@ -72,6 +72,14 @@ const INITIAL_SNAPSHOT: BotStateSnapshot = {
     maxSize: 30,
     items: [],
   },
+  diagnostics: [],
+  connectionHealth: {
+    lastConnectedAt: null,
+    lastPingOkAt: null,
+    lastActivityAt: null,
+    reconnectAttempts: 0,
+    consecutiveCiphertextErrors: 0,
+  },
 };
 
 const NAV_ITEMS: Array<{

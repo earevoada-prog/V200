@@ -21,8 +21,8 @@ const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const BOT_USER_AGENT = 'TelegramBot (like TwitterBot)';
 const MAX_SOCIAL_DOWNLOAD_BYTES = 60 * 1024 * 1024;
-const KEEP_ALIVE_HTTP_AGENT = new http.Agent({ keepAlive: true, maxSockets: 16 });
-const KEEP_ALIVE_HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 16 });
+const KEEP_ALIVE_HTTP_AGENT = new http.Agent({ keepAlive: false, maxSockets: 16, family: 4 });
+const KEEP_ALIVE_HTTPS_AGENT = new https.Agent({ keepAlive: false, maxSockets: 16, family: 4 });
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -30,14 +30,17 @@ function sleep(ms: number): Promise<void> {
 
 function isNetworkFailure(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  const name = (err instanceof Error ? err.name : '').toLowerCase();
   const code = String((err as { cause?: { code?: string }; code?: string })?.cause?.code || (err as { code?: string })?.code || '').toLowerCase();
   return (
+    name === 'timeouterror' ||
     msg.includes('fetch failed') ||
     msg.includes('network') ||
     msg.includes('econn') ||
     msg.includes('etimedout') ||
     msg.includes('enotfound') ||
     msg.includes('socket') ||
+    msg.includes('terminated') ||
     code.startsWith('und_err') ||
     code.startsWith('econn') ||
     code === 'etimedout' ||

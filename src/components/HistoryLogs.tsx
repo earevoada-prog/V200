@@ -1,4 +1,4 @@
-import { AlertCircle, CheckCircle2, Clock, Loader2, Search, Trash2 } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle2, Clock, Loader2, Search, Trash2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { BotStateSnapshot } from '../types/bot.ts';
 
@@ -8,7 +8,7 @@ interface HistoryLogsProps {
   onNavigateStudio: () => void;
 }
 
-type LogFilter = 'all' | 'whatsapp' | 'studio' | 'error';
+type LogFilter = 'all' | 'whatsapp' | 'studio' | 'error' | 'diagnostics';
 
 export function HistoryLogs({
   botState,
@@ -19,7 +19,19 @@ export function HistoryLogs({
   const [query, setQuery] = useState('');
   const [clearing, setClearing] = useState(false);
 
+  const diagnostics = botState.diagnostics ?? [];
+
+  const filteredDiagnostics = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return diagnostics.filter((item) => {
+      if (!q) return true;
+      const hay = `${item.category} ${item.message} ${item.detail || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [diagnostics, query]);
+
   const filteredLogs = useMemo(() => {
+    if (filter === 'diagnostics') return [];
     const q = query.trim().toLowerCase();
     return botState.logs.filter((item) => {
       if (filter === 'whatsapp' && item.source !== 'whatsapp') return false;
@@ -113,20 +125,24 @@ export function HistoryLogs({
 
       {/* Filter bar */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="grid grid-cols-4 sm:flex items-center gap-1 rounded-lg bg-slate-100 p-1 w-full sm:w-fit">
+        <div className="grid grid-cols-5 sm:flex items-center gap-1 rounded-lg bg-slate-100 p-1 w-full sm:w-fit">
           {(
             [
               { id: 'all', label: 'Todas' },
               { id: 'whatsapp', label: 'WhatsApp' },
               { id: 'studio', label: 'Estúdio' },
               { id: 'error', label: 'Com erro' },
+              {
+                id: 'diagnostics',
+                label: diagnostics.length > 0 ? `Alertas (${diagnostics.length})` : 'Alertas',
+              },
             ] as const
           ).map((tab) => (
             <button
               key={tab.id}
               type="button"
               onClick={() => setFilter(tab.id)}
-              className={`min-h-[38px] sm:min-h-0 rounded-md px-2 sm:px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              className={`min-h-[38px] sm:min-h-0 rounded-md px-1.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 filter === tab.id
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
@@ -143,14 +159,62 @@ export function HistoryLogs({
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Buscar remetente ou comando..."
+            placeholder={
+              filter === 'diagnostics'
+                ? 'Buscar alerta ou código de erro...'
+                : 'Buscar remetente ou comando...'
+            }
             className="w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-700 focus:outline-none"
           />
         </div>
       </div>
 
-      {/* Data Table (Desktop) / List (Mobile) or Empty State */}
-      {filteredLogs.length === 0 ? (
+      {/* Diagnostics View OR Data Table / Empty State */}
+      {filter === 'diagnostics' ? (
+        filteredDiagnostics.length === 0 ? (
+          <div className="rounded-xl border border-slate-200 bg-white p-8 sm:p-12 text-center">
+            <p className="text-base font-semibold text-slate-900">
+              {diagnostics.length === 0
+                ? 'Nenhum alerta registrado até agora'
+                : 'Nenhum alerta encontrado para esta busca'}
+            </p>
+            <p className="mt-1 text-sm text-slate-500 max-w-md mx-auto">
+              Quedas de conexão, falhas ao descriptografar mensagens, erros do WhatsApp e atrasos de entrega aparecem aqui automaticamente.
+            </p>
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white">
+            {filteredDiagnostics.map((item) => (
+              <div key={item.id} className="p-3.5 sm:px-5 sm:py-3.5 space-y-1">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-2 min-w-0">
+                    {item.level === 'error' ? (
+                      <AlertCircle className="h-4 w-4 text-red-700 shrink-0 mt-0.5" />
+                    ) : item.level === 'warn' ? (
+                      <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                    ) : (
+                      <CheckCircle2 className="h-4 w-4 text-emerald-700 shrink-0 mt-0.5" />
+                    )}
+                    <span className="text-sm font-medium text-slate-900 break-words">
+                      {item.message}
+                    </span>
+                  </div>
+                  <span className="font-mono text-xs text-slate-500 tabular-nums shrink-0">
+                    {new Date(item.timestamp).toLocaleTimeString('pt-BR', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      second: '2-digit',
+                    })}
+                  </span>
+                </div>
+                {item.detail && (
+                  <p className="pl-6 font-mono text-xs text-slate-600 break-all">{item.detail}</p>
+                )}
+              </div>
+            ))}
+          </div>
+        )
+      ) : filteredLogs.length === 0 ? (
         <div className="rounded-xl border border-slate-200 bg-white p-8 sm:p-12 text-center">
           <p className="text-base font-semibold text-slate-900">
             {botState.logs.length === 0

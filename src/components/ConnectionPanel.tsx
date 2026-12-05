@@ -1,4 +1,6 @@
 import {
+  Activity,
+  AlertTriangle,
   Check,
   CheckCircle2,
   Copy,
@@ -263,6 +265,19 @@ export function ConnectionPanel({
   }
 
   const displayError = localError || botState.lastError;
+  const isReconnectBanner = Boolean(!localError && botState.lastError && isConnecting);
+  const diagnostics = botState.diagnostics ?? [];
+  const health = botState.connectionHealth;
+  const formatTimeShort = (iso?: string | null) => {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '—';
+    return d.toLocaleTimeString('pt-BR', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  };
 
   return (
     <div className="space-y-5 sm:space-y-8">
@@ -315,9 +330,16 @@ export function ConnectionPanel({
       {displayError && (
         <div
           role="alert"
-          className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+          className={`flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between rounded-lg border px-4 py-3 text-sm ${
+            isReconnectBanner
+              ? 'border-amber-200 bg-amber-50 text-amber-900'
+              : 'border-red-200 bg-red-50 text-red-800'
+          }`}
         >
-          <span>{displayError}</span>
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+            <span className="break-words">{displayError}</span>
+          </div>
           {!isConnected &&
             (botState.hasDiskSession || savedSession) &&
             !botState.sessionInvalidated && (
@@ -325,7 +347,11 @@ export function ConnectionPanel({
                 type="button"
                 onClick={handleReconnectClick}
                 disabled={reconnectBusy || restoreBusy}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-red-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-red-800 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium text-white transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer ${
+                  isReconnectBanner
+                    ? 'bg-amber-700 hover:bg-amber-800'
+                    : 'bg-red-700 hover:bg-red-800'
+                }`}
               >
                 {reconnectBusy ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -815,6 +841,86 @@ export function ConnectionPanel({
           </section>
         </div>
       )}
+
+      {/* Live Connection Diagnostics & Error Feed */}
+      <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 space-y-4">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-2.5">
+            <Activity className="h-4 w-4 text-emerald-700 shrink-0" />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Diagnóstico e Alertas da Conexão
+              </h2>
+              <p className="text-xs text-slate-500">
+                Mostra quedas do WhatsApp, falhas de descriptografia, rejeições e lentidão em tempo real.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-slate-600 tabular-nums">
+            <span>Conectou: {formatTimeShort(health?.lastConnectedAt)}</span>
+            <span>Último ping: {formatTimeShort(health?.lastPingOkAt)}</span>
+            <span>Reconexões: {health?.reconnectAttempts ?? 0}</span>
+            {(health?.consecutiveCiphertextErrors ?? 0) > 0 && (
+              <span className="text-amber-700 font-semibold">
+                Falhas chave: {health?.consecutiveCiphertextErrors}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {diagnostics.length === 0 ? (
+          <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs text-slate-600">
+            Nenhum alerta ou erro de conexão registrado desde que o servidor iniciou.
+          </div>
+        ) : (
+          <div className="max-h-56 overflow-y-auto divide-y divide-slate-200 rounded-lg border border-slate-200">
+            {diagnostics.slice(0, 12).map((item) => {
+              const toneClass =
+                item.level === 'error'
+                  ? 'border-l-4 border-l-red-600 bg-red-50/40'
+                  : item.level === 'warn'
+                    ? 'border-l-4 border-l-amber-500 bg-amber-50/35'
+                    : 'border-l-4 border-l-slate-300 bg-white';
+              const levelLabel =
+                item.level === 'error'
+                  ? 'ERRO'
+                  : item.level === 'warn'
+                    ? 'ALERTA'
+                    : 'INFO';
+              const levelTextTone =
+                item.level === 'error'
+                  ? 'text-red-700'
+                  : item.level === 'warn'
+                    ? 'text-amber-800'
+                    : 'text-slate-600';
+
+              return (
+                <div key={item.id} className={`px-3.5 py-2.5 text-xs space-y-0.5 ${toneClass}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className={`font-mono text-[10px] font-bold shrink-0 ${levelTextTone}`}>
+                        {levelLabel}
+                      </span>
+                      <span className="font-medium text-slate-900 break-words">
+                        {item.message}
+                      </span>
+                    </div>
+                    <span className="font-mono text-[11px] text-slate-500 tabular-nums shrink-0">
+                      {formatTimeShort(item.timestamp)}
+                    </span>
+                  </div>
+                  {item.detail && (
+                    <p className="font-mono text-[11px] text-slate-600 break-all pl-12 sm:pl-14">
+                      {item.detail}
+                    </p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
 
       {/* 3-Platform Capabilities */}
       <section className="border-t border-slate-200 pt-8">

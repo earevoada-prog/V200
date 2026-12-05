@@ -303,20 +303,146 @@ function buildVideoFilter(fps: number, size: number, cropSquare: boolean): strin
     // Opaque square crop does not need an alpha plane, saving memory bandwidth and WebP encode time
     return `fps=${fps},scale=${size}:${size}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${size}:${size},setsar=1,format=yuv420p`;
   }
-  return `fps=${fps},scale=${size}:${size}:force_original_aspect_ratio=decrease:flags=fast_bilinear,setsar=1,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=yuva420p`;
+  return `fps=${fps},scale=${size}:${size}:force_original_aspect_ratio=decrease:flags=fast_bilinear,setsar=1,format=rgba,pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=yuva420p`;
+}
+
+function isWebpBuffer(buf: Buffer): boolean {
+  return (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  );
+}
+
+interface WebpImageWithAnim extends InstanceType<typeof webp.Image> {
+  hasAnim?: boolean;
+  frames?: Array<{ delay?: number }>;
+  demux?: (opts: { path?: string; prefix?: string }) => Promise<void>;
+}
+
+async function reencodeOversizedAnimatedWebp(
+  img: WebpImageWithAnim,
+  options: StickerMetadataOptions & { cropSquare?: boolean; signal?: AbortSignal },
+): Promise<{ webpBuffer: Buffer; webpSizeKb: number; isAnimated: boolean } | null> {
+  if (!img.hasAnim || !Array.isArray(img.frames) || img.frames.length === 0 || typeof img.demux !== 'function') {
+    return null;
+  }
+
+  const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'figzap_webp_demux_'));
+  const concatFile = path.join(tempDir, 'frames.txt');
+  const mp4Path = path.join(tempDir, 'anim.mp4');
+
+  try {
+    await img.demux({ path: tempDir, prefix: 'frame' });
+    const entries = await fs.promises.readdir(tempDir);
+    const frameFiles = entries
+      .filter((name) => /^frame_\d+\.webp$/i.test(name))
+      .sort((a, b) => {
+        const na = Number(a.match(/\d+/)?.[0] || 0);
+        const nb = Number(b.match(/\d+/)?.[0] || 0);
+        return na - nb;
+      });
+
+    if (frameFiles.length === 0) {
+      return null;
+    }
+
+    const lines: string[] = [];
+    for (let i = 0; i < frameFiles.length; i++) {
+      const framePath = path.join(tempDir, frameFiles[i]).replace(/'/g, "'\\''");
+      const rawDelayMs = Number(img.frames[i]?.delay ?? 100);
+      const delaySec = Math.max(0.03, Math.min(2.0, (rawDelayMs > 0 ? rawDelayMs : 100) / 1000));
+      lines.push(`file '${framePath}'`);
+      lines.push(`duration ${delaySec.toFixed(3)}`);
+    }
+    const lastFramePath = path.join(tempDir, frameFiles[frameFiles.length - 1]).replace(/'/g, "'\\''");
+    lines.push(`file '${lastFramePath}'`);
+    await fs.promises.writeFile(concatFile, lines.join('\n'), 'utf-8');
+
+    await runFfmpeg(
+      [
+        '-y',
+        '-threads',
+        '1',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        concatFile,
+        '-t',
+        '10',
+        '-vf',
+        'fps=12,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'ultrafast',
+        '-crf',
+        '23',
+        '-pix_fmt',
+        'yuv420p',
+        mp4Path,
+      ],
+      options.signal,
+    );
+
+    const mp4Buf = await fs.promises.readFile(mp4Path);
+    const vidRes = await videoToStickerAndAudio(mp4Buf, 'mp4', {
+      packName: options.packName,
+      authorName: options.authorName,
+      emojis: options.emojis,
+      maxDurationSec: 10,
+      cropSquare: options.cropSquare !== false,
+      extractAudio: false,
+      strictAudioProtection: false,
+      generateMp3Preview: false,
+      signal: options.signal,
+    });
+    return {
+      webpBuffer: vidRes.webpBuffer,
+      webpSizeKb: vidRes.webpSizeKb,
+      isAnimated: true,
+    };
+  } finally {
+    await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 export async function imageToWebpSticker(
   inputBuffer: Buffer,
   ext: string,
   options: StickerMetadataOptions & { cropSquare?: boolean; signal?: AbortSignal },
-): Promise<{ webpBuffer: Buffer; webpSizeKb: number }> {
-  // Fast path: only bypass FFmpeg when input is already a 512x512 sticker WebP under WhatsApp's 480 KB cap
-  if (ext.toLowerCase() === 'webp' && inputBuffer.length <= MAX_STICKER_BYTES) {
+): Promise<{ webpBuffer: Buffer; webpSizeKb: number; isAnimated: boolean }> {
+  const isWebpInput = ext.toLowerCase() === 'webp' || isWebpBuffer(inputBuffer);
+  if (isWebpInput) {
     try {
-      const img = new webp.Image();
+      const img = new webp.Image() as WebpImageWithAnim;
       await img.load(inputBuffer);
-      if (img.width === 512 && img.height === 512) {
+      const isAnim = Boolean(img.hasAnim);
+
+      // Animated WebP cannot be decoded directly by FFmpeg; preserve valid stickers or demux-reencode oversized ones
+      if (isAnim) {
+        if (inputBuffer.length <= MAX_STICKER_BYTES) {
+          img.exif = createWhatsAppExif(options);
+          const saved = await img.save(null);
+          const webpBuffer = Buffer.isBuffer(saved) ? saved : Buffer.from(saved);
+          if (webpBuffer.length <= MAX_STICKER_BYTES + 24 * 1024) {
+            return {
+              webpBuffer,
+              webpSizeKb: Math.max(1, Math.round(webpBuffer.length / 1024)),
+              isAnimated: true,
+            };
+          }
+        }
+        const reencoded = await reencodeOversizedAnimatedWebp(img, options);
+        if (reencoded) {
+          return reencoded;
+        }
+      }
+
+      // Fast path for already-512x512 static WebP stickers under WhatsApp cap
+      if (!isAnim && img.width === 512 && img.height === 512 && inputBuffer.length <= MAX_STICKER_BYTES) {
         img.exif = createWhatsAppExif(options);
         const saved = await img.save(null);
         const webpBuffer = Buffer.isBuffer(saved) ? saved : Buffer.from(saved);
@@ -324,17 +450,19 @@ export async function imageToWebpSticker(
           return {
             webpBuffer,
             webpSizeKb: Math.max(1, Math.round(webpBuffer.length / 1024)),
+            isAnimated: false,
           };
         }
       }
-    } catch {
-      // Fall through to FFmpeg if container needs resizing or re-encoding
+    } catch (err) {
+      throwIfAborted(options.signal);
+      // Fall through to FFmpeg for static images or corrupt/unknown containers
     }
   }
 
   const tempId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-  const inputPath = path.join(os.tmpdir(), `figzap_img_${tempId}.${ext || 'png'}`);
-  const outputPath = path.join(os.tmpdir(), `figzap_img_${tempId}.webp`);
+  const inputPath = path.join(os.tmpdir(), `figzap_img_in_${tempId}.${ext || 'png'}`);
+  const outputPath = path.join(os.tmpdir(), `figzap_img_out_${tempId}.webp`);
 
   try {
     await fs.promises.writeFile(inputPath, inputBuffer);
@@ -352,6 +480,8 @@ export async function imageToWebpSticker(
         '1',
         '-i',
         inputPath,
+        '-frames:v',
+        '1',
         '-vcodec',
         'libwebp',
         '-vf',
@@ -374,6 +504,7 @@ export async function imageToWebpSticker(
     return {
       webpBuffer,
       webpSizeKb: Math.max(1, Math.round(webpBuffer.length / 1024)),
+      isAnimated: false,
     };
   } finally {
     for (const file of [inputPath, outputPath]) {
@@ -475,11 +606,11 @@ export async function videoToStickerAndAudio(
   const { signal } = options;
   return withFfmpegSlot(async () => {
     const tempId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-    const rawInputPath = path.join(os.tmpdir(), `figzap_vid_${tempId}.${ext || 'mp4'}`);
-    const normalizedPath = path.join(os.tmpdir(), `figzap_norm_${tempId}.mp4`);
-    const outputWebpPath = path.join(os.tmpdir(), `figzap_vid_${tempId}.webp`);
-    const outputOggPath = path.join(os.tmpdir(), `figzap_vid_${tempId}.ogg`);
-    const outputMp3Path = path.join(os.tmpdir(), `figzap_vid_${tempId}.mp3`);
+    const rawInputPath = path.join(os.tmpdir(), `figzap_vid_in_${tempId}.${ext || 'mp4'}`);
+    const normalizedPath = path.join(os.tmpdir(), `figzap_vid_norm_${tempId}.mp4`);
+    const outputWebpPath = path.join(os.tmpdir(), `figzap_vid_out_${tempId}.webp`);
+    const outputOggPath = path.join(os.tmpdir(), `figzap_vid_out_${tempId}.ogg`);
+    const outputMp3Path = path.join(os.tmpdir(), `figzap_vid_out_${tempId}.mp3`);
 
     try {
       await fs.promises.writeFile(rawInputPath, inputBuffer);
@@ -577,6 +708,10 @@ export async function videoToStickerAndAudio(
           const combinedArgs = [
             '-y',
             ...getFfmpegThreadArgs(),
+            '-fflags',
+            '+genpts+igndts',
+            '-err_detect',
+            'ignore_err',
             '-i',
             workingInputPath,
             '-t',
@@ -773,11 +908,61 @@ export async function videoToStickerAndAudio(
         if (
           options.strictAudioProtection &&
           detectedMaxDb !== null &&
-          (!Number.isFinite(detectedMaxDb) || detectedMaxDb <= -80)
+          (!Number.isFinite(detectedMaxDb) || detectedMaxDb <= -85)
         ) {
-          throw new Error(
-            `Camada de proteção de áudio: a faixa de áudio deste vídeo está muda/silenciosa. Envie um vídeo com som audível ou use ${options.stickerOnlyCommand || '!fig'}.`,
-          );
+          // Verify against filterless raw extraction in case aresample/afade clipped or offset audio PTS
+          try {
+            const rawVol = await runFfmpeg(
+              [
+                '-y',
+                ...getFfmpegThreadArgs(),
+                '-fflags',
+                '+genpts+igndts',
+                '-i',
+                workingInputPath,
+                '-t',
+                String(effectiveDuration),
+                '-map',
+                '0:a:0',
+                '-vn',
+                '-sn',
+                '-dn',
+                '-ac',
+                '1',
+                '-ar',
+                '48000',
+                '-af',
+                'volumedetect',
+                '-c:a',
+                'libopus',
+                '-b:a',
+                '48k',
+                '-application',
+                'audio',
+                '-map_metadata',
+                '-1',
+                '-f',
+                'ogg',
+                outputOggPath,
+              ],
+              signal,
+            );
+            const rawMatch = /max_volume:\s*(-?[\d.]+|-inf)\s*dB/.exec(rawVol.stderr || '');
+            if (rawMatch?.[1]) {
+              detectedMaxDb = rawMatch[1] === '-inf' ? -Infinity : Number(rawMatch[1]);
+            }
+          } catch {
+            throwIfAborted(signal);
+          }
+
+          if (
+            detectedMaxDb !== null &&
+            (!Number.isFinite(detectedMaxDb) || detectedMaxDb <= -85)
+          ) {
+            throw new Error(
+              `Camada de proteção de áudio: a faixa de áudio deste vídeo está muda/silenciosa. Envie um vídeo com som audível ou use ${options.stickerOnlyCommand || '!fig'}.`,
+            );
+          }
         }
 
         let candidateOgg: Buffer | null = null;
@@ -1054,8 +1239,8 @@ export async function extractAudioOnly(
 ): Promise<{ oggBuffer: Buffer; durationSec: number; audioSizeKb: number }> {
   return withAudioSlot(async () => {
     const tempId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-    const inputPath = path.join(os.tmpdir(), `figzap_aud_${tempId}.${ext || 'mp4'}`);
-    const outputOggPath = path.join(os.tmpdir(), `figzap_aud_${tempId}.ogg`);
+    const inputPath = path.join(os.tmpdir(), `figzap_aud_in_${tempId}.${ext || 'mp4'}`);
+    const outputOggPath = path.join(os.tmpdir(), `figzap_aud_out_${tempId}.ogg`);
 
     try {
       await fs.promises.writeFile(inputPath, inputBuffer);
@@ -1123,7 +1308,7 @@ export async function computeOggWaveform(oggBuffer: Buffer): Promise<Uint8Array 
     const { stdout } = await execFileAsync(
       'ffmpeg',
       ['-nostdin', '-v', 'error', '-y', '-threads', '1', '-t', '4', '-i', inputPath, '-ac', '1', '-ar', '8000', '-f', 's16le', 'pipe:1'],
-      { encoding: 'buffer', maxBuffer: 8 * 1024 * 1024, timeout: 3_500 },
+      { encoding: 'buffer', maxBuffer: 8 * 1024 * 1024, timeout: 6_000 },
     );
     const totalSamples = Math.floor(stdout.length / 2);
     if (totalSamples < 64) return undefined;

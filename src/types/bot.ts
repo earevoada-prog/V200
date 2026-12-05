@@ -69,6 +69,23 @@ export interface BotQueueStatus {
   items: QueueItemSummary[];
 }
 
+export interface BotDiagnosticEvent {
+  id: string;
+  timestamp: string;
+  level: 'error' | 'warn' | 'info';
+  category: 'connection' | 'decrypt' | 'send' | 'whatsapp' | 'system';
+  message: string;
+  detail?: string;
+}
+
+export interface BotConnectionHealth {
+  lastConnectedAt: string | null;
+  lastPingOkAt: string | null;
+  lastActivityAt: string | null;
+  reconnectAttempts: number;
+  consecutiveCiphertextErrors: number;
+}
+
 export interface BotStateSnapshot {
   status: ConnectionStatus;
   qrDataUrl: string | null;
@@ -86,6 +103,8 @@ export interface BotStateSnapshot {
   logs: ConversionLogItem[];
   stats: BotStats;
   queue?: BotQueueStatus;
+  diagnostics?: BotDiagnosticEvent[];
+  connectionHealth?: BotConnectionHealth;
 }
 
 export interface StudioConvertResponse {
