@@ -917,7 +917,11 @@ export default function App() {
       // ignore storage errors
     }
     if (botState.hasDiskSession) {
-      const resp = await fetch('/api/whatsapp/reconnect', { method: 'POST' });
+      const resp = await fetch('/api/whatsapp/reconnect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: true }),
+      });
       const data = (await resp.json()) as { error?: string; state?: BotStateSnapshot };
       if (resp.ok) {
         if (data.state) setBotState(data.state);

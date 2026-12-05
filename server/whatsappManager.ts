@@ -678,6 +678,16 @@ class WhatsAppBotManager extends EventEmitter {
       return;
     }
 
+    if (lower.includes('buffer timeout reached')) {
+      this.recordDiagnostic(
+        'info',
+        'connection',
+        'Sincronização inicial concluída após reconectar.',
+        'Fila de eventos do WhatsApp liberada normalmente',
+      );
+      return;
+    }
+
     if (
       lower.includes('timed out waiting for message') ||
       lower.includes('buffer timeout') ||
@@ -1469,21 +1479,33 @@ class WhatsAppBotManager extends EventEmitter {
     }
   }
 
-  async reconnectSavedSession(): Promise<void> {
+  async reconnectSavedSession(force = true): Promise<void> {
     if (!this.hasRegisteredSession()) {
       throw new Error('Nenhuma sessão salva encontrada no servidor. Faça o pareamento ou restaure um backup.');
     }
-    if (this.status === 'connected' && this.sock && !this.isTransportClosed(this.sock)) {
-      this.emitUpdate();
+    if (!force && this.status === 'connected' && this.sock && !this.isTransportClosed(this.sock)) {
+      this.emitUpdate(true);
       return;
     }
+    this.clearReconnectTimer();
+    this.clearConnectingTimer();
     this.pauseAutoRestore = false;
     this.sessionInvalidated = false;
     this.reconnectAttempts = 0;
     this.restartRequiredCount = 0;
     this.badSessionCount = 0;
     this.connectionReplacedCount = 0;
+    this.consecutiveWatchdogFailures = 0;
+    this.consecutiveSendTimeouts = 0;
+    this.consecutiveCiphertextErrors = 0;
+    this.firstCiphertextErrorAt = 0;
     this.pendingPairingPhone = null;
+    this.lastError = null;
+    this.recordDiagnostic(
+      'info',
+      'connection',
+      'Reconexão manual solicitada pelo painel — reiniciando conexão com o WhatsApp.',
+    );
     await this.startSocket({ mode: 'resume' });
   }
 

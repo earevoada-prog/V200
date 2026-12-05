@@ -168,9 +168,11 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/whatsapp/reconnect', async (_req, res) => {
+  app.post('/api/whatsapp/reconnect', async (req, res) => {
     try {
-      await whatsappManager.reconnectSavedSession();
+      const body = (req.body || {}) as { force?: boolean };
+      const force = body.force !== false;
+      await whatsappManager.reconnectSavedSession(force);
       res.json({ ok: true, state: whatsappManager.getSnapshot() });
     } catch (err) {
       res.status(400).json({

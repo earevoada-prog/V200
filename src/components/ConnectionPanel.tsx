@@ -61,6 +61,7 @@ export function ConnectionPanel({
   const [disconnectBusy, setDisconnectBusy] = useState(false);
   const [restoreBusy, setRestoreBusy] = useState(false);
   const [reconnectBusy, setReconnectBusy] = useState(false);
+  const [reconnectDoneMsg, setReconnectDoneMsg] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -198,9 +199,12 @@ export function ConnectionPanel({
 
   async function handleReconnectClick() {
     setLocalError(null);
+    setReconnectDoneMsg(false);
     setReconnectBusy(true);
     try {
       await onReconnect();
+      setReconnectDoneMsg(true);
+      setTimeout(() => setReconnectDoneMsg(false), 3000);
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : 'Não foi possível reconectar a sessão.');
     } finally {
@@ -523,10 +527,10 @@ export function ConnectionPanel({
               <button
                 type="button"
                 onClick={botState.hasDiskSession ? handleReconnectClick : handleRestoreClick}
-                disabled={restoreBusy || reconnectBusy || isConnecting}
+                disabled={restoreBusy || reconnectBusy}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer"
               >
-                {restoreBusy || reconnectBusy || isConnecting ? (
+                {restoreBusy || reconnectBusy ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <RefreshCw className="h-3.5 w-3.5" />
@@ -605,6 +609,20 @@ export function ConnectionPanel({
                   <Power className="h-4 w-4" />
                 )}
                 {botState.config.botPaused ? 'Ligar bot agora' : 'Desligar bot (Descanso)'}
+              </button>
+              <button
+                type="button"
+                onClick={handleReconnectClick}
+                disabled={reconnectBusy || disconnectBusy}
+                title="Reinicia a conexão do WhatsApp agora sem deslogar (útil após erros de rede ou descriptografia)"
+                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm font-medium text-emerald-900 hover:bg-emerald-100 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
+              >
+                {reconnectBusy ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-4 w-4" />
+                )}
+                {reconnectDoneMsg ? 'Reconectado!' : 'Reconectar agora'}
               </button>
               <button
                 type="button"
@@ -857,14 +875,31 @@ export function ConnectionPanel({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-slate-600 tabular-nums">
-            <span>Conectou: {formatTimeShort(health?.lastConnectedAt)}</span>
-            <span>Último ping: {formatTimeShort(health?.lastPingOkAt)}</span>
-            <span>Reconexões: {health?.reconnectAttempts ?? 0}</span>
-            {(health?.consecutiveCiphertextErrors ?? 0) > 0 && (
-              <span className="text-amber-700 font-semibold">
-                Falhas chave: {health?.consecutiveCiphertextErrors}
-              </span>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-slate-600 tabular-nums">
+              <span>Conectou: {formatTimeShort(health?.lastConnectedAt)}</span>
+              <span>Último ping: {formatTimeShort(health?.lastPingOkAt)}</span>
+              <span>Reconexões: {health?.reconnectAttempts ?? 0}</span>
+              {(health?.consecutiveCiphertextErrors ?? 0) > 0 && (
+                <span className="text-amber-700 font-semibold">
+                  Falhas chave: {health?.consecutiveCiphertextErrors}
+                </span>
+              )}
+            </div>
+            {(botState.hasDiskSession || savedSession) && !botState.sessionInvalidated && (
+              <button
+                type="button"
+                onClick={handleReconnectClick}
+                disabled={reconnectBusy || restoreBusy || disconnectBusy}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
+              >
+                {reconnectBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-700" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5 text-emerald-700" />
+                )}
+                {reconnectDoneMsg ? 'Conexão reiniciada' : 'Reconectar WhatsApp'}
+              </button>
             )}
           </div>
         </div>
