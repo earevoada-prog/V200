@@ -172,6 +172,7 @@ interface QueuedStickerRequest {
   fingerprintKey?: string;
   reactChain?: Promise<void>;
   reactFinished?: boolean;
+  lastReactTs?: number;
 }
 
 function unwrapMessage(msg?: proto.IMessage | null): proto.IMessage | null {
@@ -540,16 +541,34 @@ class WhatsAppBotManager extends EventEmitter {
       .catch(() => {})
       .then(async () => {
         if (skipIfFinished && job?.reactFinished) return;
-        if (this.isIntentionalClose || this.sock !== sock) return;
-        try {
-          const r = await withTimeout(
-            sock.sendMessage(jid, { react: { text: emoji, key: msgKey } }),
-            8_000,
-            'react timeout',
-          );
-          this.rememberBotMessage(r?.key.id);
-        } catch {
-          // Reaction failures are non-fatal
+        const targetSock = job?.sock && this.sock === job.sock ? job.sock : sock;
+        if (this.isIntentionalClose || !targetSock || this.sock !== targetSock) return;
+
+        const maxAttempts = emoji === '✅' || emoji === '❌' ? 2 : 1;
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          if (skipIfFinished && job?.reactFinished) return;
+          if (this.isIntentionalClose || this.sock !== targetSock) return;
+          const senderTimestampMs = Math.max(Date.now(), (job?.lastReactTs ?? 0) + 5);
+          if (job) {
+            job.lastReactTs = senderTimestampMs;
+          }
+          try {
+            const r = await withTimeout(
+              targetSock.sendMessage(jid, {
+                react: { text: emoji, key: msgKey, senderTimestampMs },
+              }),
+              20_000,
+              'react timeout',
+            );
+            this.rememberBotMessage(r?.key.id);
+            return;
+          } catch (err) {
+            if (attempt + 1 < maxAttempts) {
+              await new Promise((r) => setTimeout(r, 500));
+            } else if (emoji === '✅' || emoji === '❌') {
+              console.warn(`[FigZap] Falha ao atualizar emoji para ${emoji}:`, err);
+            }
+          }
         }
       });
     if (job) {
