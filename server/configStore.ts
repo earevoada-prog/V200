@@ -61,8 +61,14 @@ function ensureDirs(): void {
   }
 }
 
+const MAX_RETAINED_LOGS = 60;
+
 class ConfigStore {
   private data: PersistedStore;
+  private saveTimer: NodeJS.Timeout | null = null;
+  private saveInFlight: Promise<void> | null = null;
+  private saveQueued = false;
+  private dirty = false;
 
   constructor() {
     ensureDirs();
@@ -97,7 +103,7 @@ class ConfigStore {
           loadedCfg.cmdStickerAudio = 'som';
           loadedCfg.cmdStickerOnly = 'fig';
         }
-        const logs = Array.isArray(parsed.logs) ? parsed.logs.slice(0, 100) : [];
+        const logs = Array.isArray(parsed.logs) ? parsed.logs.slice(0, MAX_RETAINED_LOGS) : [];
         const derived = this.deriveCountersFromLogs(logs);
         const counters: PersistedCounters = {
           totalWithAudio:
@@ -131,11 +137,58 @@ class ConfigStore {
     };
   }
 
-  private save(): void {
+  private saveSync(): void {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    this.saveQueued = false;
+    this.dirty = false;
     ensureDirs();
-    const tmpFile = `${STORE_FILE}.${process.pid}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(this.data, null, 2), 'utf-8');
+    const tmpFile = `${STORE_FILE}.${process.pid}.sync.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(this.data), 'utf-8');
     fs.renameSync(tmpFile, STORE_FILE);
+  }
+
+  private scheduleAsyncSave(delayMs = 250): void {
+    this.dirty = true;
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      void this.runAsyncSaveLoop();
+    }, delayMs);
+    this.saveTimer.unref?.();
+  }
+
+  private async runAsyncSaveLoop(): Promise<void> {
+    if (this.saveInFlight) {
+      this.saveQueued = true;
+      return this.saveInFlight;
+    }
+
+    this.saveInFlight = (async () => {
+      do {
+        this.saveQueued = false;
+        this.dirty = false;
+        try {
+          ensureDirs();
+          const tmpFile = `${STORE_FILE}.${process.pid}.async.tmp`;
+          await fs.promises.writeFile(tmpFile, JSON.stringify(this.data), 'utf-8');
+          await fs.promises.rename(tmpFile, STORE_FILE);
+        } catch (err) {
+          console.error('[FigZap] Falha ao salvar store em disco:', err);
+        }
+      } while (this.saveQueued || this.dirty);
+    })().finally(() => {
+      this.saveInFlight = null;
+    });
+
+    return this.saveInFlight;
+  }
+
+  public flushSync(): void {
+    if (!this.dirty && !this.saveTimer) return;
+    this.saveSync();
   }
 
   getConfig(): BotConfig {
@@ -172,7 +225,7 @@ class ConfigStore {
           ? partial.botPaused
           : Boolean(this.data.config.botPaused),
     };
-    this.save();
+    this.scheduleAsyncSave(150);
     return this.getConfig();
   }
 
@@ -181,7 +234,7 @@ class ConfigStore {
   }
 
   addLog(entry: ConversionLogItem): ConversionLogItem[] {
-    this.data.logs = [entry, ...this.data.logs].slice(0, 100);
+    this.data.logs = [entry, ...this.data.logs].slice(0, MAX_RETAINED_LOGS);
     if (entry.command !== 'Boas-vindas') {
       if (entry.status === 'success') {
         if (entry.hasAudio) {
@@ -193,7 +246,7 @@ class ConfigStore {
         this.data.counters.totalErrors += 1;
       }
     }
-    this.save();
+    this.scheduleAsyncSave(350);
     return this.getLogs();
   }
 
@@ -201,7 +254,7 @@ class ConfigStore {
     this.data.logs = [];
     this.data.counters = { totalWithAudio: 0, totalWithoutAudio: 0, totalErrors: 0 };
     this.data.lastClearedAt = new Date().toISOString();
-    this.save();
+    this.saveSync();
   }
 
   getLastClearedAt(): string | null {
@@ -236,7 +289,7 @@ class ConfigStore {
               typeof item.command === 'string' &&
               (item.status === 'success' || item.status === 'error'),
           )
-          .slice(0, 100)
+          .slice(0, MAX_RETAINED_LOGS)
       : [];
 
     const stickerLogs = incomingLogs.filter(
@@ -286,7 +339,7 @@ class ConfigStore {
       }
       this.data.logs = Array.from(mergedById.values())
         .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
-        .slice(0, 100);
+        .slice(0, MAX_RETAINED_LOGS);
       this.data.counters = {
         totalWithAudio: Math.max(this.data.counters.totalWithAudio, incomingCounters.totalWithAudio),
         totalWithoutAudio: Math.max(
@@ -297,7 +350,7 @@ class ConfigStore {
       };
     }
 
-    this.save();
+    this.scheduleAsyncSave(150);
     return { restored: true };
   }
 

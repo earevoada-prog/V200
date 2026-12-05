@@ -274,6 +274,29 @@ interface WebpPass {
 }
 
 function selectWebpPasses(durationSec: number): WebpPass[] {
+  if (IS_LOW_RESOURCE) {
+    // On Render / 1-vCPU instances, start at an efficient size/quality so most stickers pass on the 1st encode
+    if (durationSec <= 4.5) {
+      return [
+        { fps: 10, size: 320, q: 24, level: 0 },
+        { fps: 8, size: 280, q: 17, level: 0 },
+        { fps: 6, size: 240, q: 11, level: 0 },
+      ];
+    }
+    if (durationSec <= 7.5) {
+      return [
+        { fps: 8, size: 296, q: 18, level: 0 },
+        { fps: 6, size: 256, q: 13, level: 0 },
+        { fps: 5, size: 224, q: 8, level: 1 },
+      ];
+    }
+    return [
+      { fps: 7, size: 272, q: 14, level: 0 },
+      { fps: 6, size: 240, q: 10, level: 0 },
+      { fps: 5, size: 212, q: 7, level: 1 },
+    ];
+  }
+
   if (durationSec <= 4.5) {
     return [
       { fps: 11, size: 368, q: 28, level: 0 },
@@ -1307,8 +1330,8 @@ export async function computeOggWaveform(oggBuffer: Buffer): Promise<Uint8Array 
     await fs.promises.writeFile(inputPath, oggBuffer);
     const { stdout } = await execFileAsync(
       'ffmpeg',
-      ['-nostdin', '-v', 'error', '-y', '-threads', '1', '-t', '4', '-i', inputPath, '-ac', '1', '-ar', '8000', '-f', 's16le', 'pipe:1'],
-      { encoding: 'buffer', maxBuffer: 8 * 1024 * 1024, timeout: 6_000 },
+      ['-nostdin', '-v', 'quiet', '-y', '-threads', '1', '-t', '4', '-i', inputPath, '-ac', '1', '-ar', '8000', '-f', 's16le', 'pipe:1'],
+      { encoding: 'buffer', maxBuffer: 2 * 1024 * 1024, timeout: 4_000 },
     );
     const totalSamples = Math.floor(stdout.length / 2);
     if (totalSamples < 64) return undefined;

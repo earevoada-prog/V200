@@ -467,6 +467,8 @@ export default function App() {
   const metricsRestoreInFlightRef = useRef(false);
   const lastMetricsRestoreAttemptRef = useRef(0);
   const serverStateSyncedRef = useRef(false);
+  const lastSessionBackupFetchRef = useRef(0);
+  const lastSyncedPhoneRef = useRef<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -696,21 +698,21 @@ export default function App() {
     window.addEventListener('focus', handleWakeup);
     window.addEventListener('online', handleWakeup);
 
-    // Periodic state sync while panel is open so UI never shows stale "Bot Online" status
+    // Fallback state sync every 30s only if SSE stream appears stale or closed
     const stateSyncTimer = setInterval(() => {
-      refreshState();
-      if (
+      const sseDisconnected =
         !evtSource ||
-        evtSource.readyState === EventSource.CLOSED ||
-        Date.now() - lastSseActivityAt > 35 * 1000
-      ) {
+        evtSource.readyState !== EventSource.OPEN ||
+        Date.now() - lastSseActivityAt > 35 * 1000;
+      if (sseDisconnected) {
+        refreshState();
         if (sseReconnectTimer) {
           clearTimeout(sseReconnectTimer);
           sseReconnectTimer = null;
         }
         connectSse();
       }
-    }, 20 * 1000);
+    }, 30 * 1000);
 
     return () => {
       active = false;
@@ -755,57 +757,87 @@ export default function App() {
       }, delay);
     };
 
-    const syncBackup = () => {
+    const syncBackup = (force = false) => {
+      const phoneKey = botState.connectedPhone || 'connected';
+      const now = Date.now();
+      if (
+        !force &&
+        lastSyncedPhoneRef.current === phoneKey &&
+        now - lastSessionBackupFetchRef.current < 3 * 60 * 1000
+      ) {
+        return;
+      }
+      lastSessionBackupFetchRef.current = now;
       fetch('/api/whatsapp/session-backup')
         .then((res) => (res.ok ? res.json() : null))
         .then(async (bundle: SavedLocalSession | null) => {
           if (!active) return;
           if (!bundle || !bundle.files) {
+            lastSessionBackupFetchRef.current = 0;
             scheduleQuickRetry();
             return;
           }
           retryAttempt = 0;
+          lastSyncedPhoneRef.current = phoneKey;
           await writeSavedSessionAsync(bundle);
           if (active) setSavedSession(bundle);
         })
         .catch(() => {
+          lastSessionBackupFetchRef.current = 0;
           scheduleQuickRetry();
         });
     };
 
     const handleVisibilityOrHide = () => {
       if (document.visibilityState === 'hidden') {
-        syncBackup();
+        syncBackup(true);
       }
     };
+    const handlePageHide = () => syncBackup(true);
 
-    syncBackup();
-    const refreshTimer = setInterval(syncBackup, 2 * 60 * 1000);
+    syncBackup(false);
+    const refreshTimer = setInterval(() => syncBackup(true), 10 * 60 * 1000);
     document.addEventListener('visibilitychange', handleVisibilityOrHide);
-    window.addEventListener('pagehide', syncBackup);
+    window.addEventListener('pagehide', handlePageHide);
 
     return () => {
       active = false;
       if (retryTimer) clearTimeout(retryTimer);
       clearInterval(refreshTimer);
       document.removeEventListener('visibilitychange', handleVisibilityOrHide);
-      window.removeEventListener('pagehide', syncBackup);
+      window.removeEventListener('pagehide', handlePageHide);
     };
   }, [botState.status, botState.connectedPhone, botState.authSyncVersion]);
 
   // Persist metrics, logs, and config locally in IndexedDB/localStorage so updates/restarts never wipe them
+  const totalWithAudioCount = botState.stats.totalWithAudio;
+  const totalWithoutAudioCount = botState.stats.totalWithoutAudio;
+  const totalErrorCount = botState.stats.totalErrors;
+  const logsCount = botState.logs.length;
+  const latestLogId = botState.logs[0]?.id ?? '';
+
   useEffect(() => {
     if (!serverStateSyncedRef.current) return;
     const score = getMetricsScore(botState.stats, botState.logs);
     if (score === 0) return;
 
-    void writeSavedMetricsAsync({
-      stats: botState.stats,
-      logs: botState.logs,
-      config: botState.config,
-      savedAt: new Date().toISOString(),
-    });
-  }, [botState.stats, botState.logs, botState.config]);
+    const timer = setTimeout(() => {
+      void writeSavedMetricsAsync({
+        stats: botState.stats,
+        logs: botState.logs,
+        config: botState.config,
+        savedAt: new Date().toISOString(),
+      });
+    }, 1_000);
+    return () => clearTimeout(timer);
+  }, [
+    totalWithAudioCount,
+    totalWithoutAudioCount,
+    totalErrorCount,
+    logsCount,
+    latestLogId,
+    botState.config,
+  ]);
 
   async function handleStartQr() {
     localStorage.removeItem(AUTO_RESTORE_PAUSED_KEY);

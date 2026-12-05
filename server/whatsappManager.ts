@@ -26,6 +26,7 @@ import crypto from 'crypto';
 import { EventEmitter } from 'events';
 import fs from 'fs';
 import https from 'https';
+import os from 'os';
 import path from 'path';
 import pino from 'pino';
 import QRCode from 'qrcode';
@@ -154,15 +155,19 @@ const WA_SOCKET_HTTPS_AGENT = new https.Agent({
   maxSockets: 24,
   family: 4,
 });
-const MAX_QUEUE_SIZE = 30;
-const MAX_PER_USER_QUEUE = 6;
-const MAX_CONCURRENT_WORKERS = 4;
+const IS_LOW_RESOURCE =
+  Boolean(process.env.RENDER) ||
+  os.totalmem() <= 1536 * 1024 * 1024 ||
+  os.cpus().length <= 1;
+const MAX_QUEUE_SIZE = IS_LOW_RESOURCE ? 20 : 30;
+const MAX_PER_USER_QUEUE = 4;
+const MAX_CONCURRENT_WORKERS = IS_LOW_RESOURCE ? 2 : 4;
 const MEDIA_DOWNLOAD_TIMEOUT_MS = 15_000;
 const WORKER_JOB_TIMEOUT_MS = 180_000;
 const SEND_MESSAGE_TIMEOUT_MS = 75_000;
 const MEDIA_PREPARE_TIMEOUT_MS = 65_000;
-const MAX_WA_MEDIA_BYTES = 60 * 1024 * 1024;
-const MAX_DIAGNOSTICS_LOG = 40;
+const MAX_WA_MEDIA_BYTES = IS_LOW_RESOURCE ? 35 * 1024 * 1024 : 50 * 1024 * 1024;
+const MAX_DIAGNOSTICS_LOG = 25;
 
 export function shouldSyncFigZapHistoryMessage(
   syncType: proto.HistorySync.HistorySyncType | number | null | undefined,
@@ -505,7 +510,7 @@ function isCredsAuthenticated(
   return Boolean(creds.registered || (creds.me?.id && creds.account));
 }
 
-const MESSAGE_DEDUPE_TTL_MS = 30 * 60 * 1000;
+const MESSAGE_DEDUPE_TTL_MS = 15 * 60 * 1000;
 const REQUEST_FINGERPRINT_TTL_MS = 4 * 1000;
 const MAX_UNREGISTERED_RECONNECT_ATTEMPTS = 6;
 const VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -519,7 +524,10 @@ const SUPERVISOR_INTERVAL_MS = 15_000;
 const RECONNECT_CLOSE_COOLDOWN_MS = 1_800;
 const RECOVER_COOLDOWN_MS = 25_000;
 const GROUP_CACHE_TTL_MS = 15 * 60 * 1000;
-const SENT_MESSAGE_TTL_MS = 30 * 60 * 1000;
+const SENT_MESSAGE_TTL_MS = 10 * 60 * 1000;
+const AUTH_BUNDLE_CACHE_TTL_MS = 90_000;
+const AUTH_SYNC_THROTTLE_MS = 300_000;
+const MAX_BACKUP_PREKEYS = 80;
 
 class WhatsAppBotManager extends EventEmitter {
   private sock: WASocket | null = null;
@@ -578,6 +586,13 @@ class WhatsAppBotManager extends EventEmitter {
   private firstCiphertextErrorAt = 0;
   private diagnostics: BotDiagnosticEvent[] = [];
   private recentDiagnosticKeys = new Map<string, number>();
+  private lastAuthSyncEmittedAt = 0;
+  private emitUpdateTimer: NodeJS.Timeout | null = null;
+  private lastEmittedStatus: ConnectionStatus | null = null;
+  private cachedAuthBundle: {
+    data: { files: Record<string, string>; phone: string | null; name: string | null };
+    createdAt: number;
+  } | null = null;
 
   constructor() {
     super();
@@ -757,8 +772,25 @@ class WhatsAppBotManager extends EventEmitter {
     };
   }
 
-  emitUpdate(): void {
-    this.emit('state', this.getSnapshot());
+  emitUpdate(immediate = false): void {
+    const statusChanged = this.status !== this.lastEmittedStatus;
+    if (immediate || statusChanged) {
+      if (this.emitUpdateTimer) {
+        clearTimeout(this.emitUpdateTimer);
+        this.emitUpdateTimer = null;
+      }
+      this.lastEmittedStatus = this.status;
+      this.emit('state', this.getSnapshot());
+      return;
+    }
+
+    if (this.emitUpdateTimer) return;
+    this.emitUpdateTimer = setTimeout(() => {
+      this.emitUpdateTimer = null;
+      this.lastEmittedStatus = this.status;
+      this.emit('state', this.getSnapshot());
+    }, 80);
+    this.emitUpdateTimer.unref?.();
   }
 
   private clearQueue(): void {
@@ -1004,7 +1036,7 @@ class WhatsAppBotManager extends EventEmitter {
         const meta = await withTimeout(sock.groupMetadata(jid), 10_000, 'groupMetadata timeout');
         if (meta) {
           this.groupMetadataCache.set(jid, { meta, fetchedAt: Date.now() });
-          if (this.groupMetadataCache.size > 200) {
+          if (this.groupMetadataCache.size > 100) {
             const oldestKey = this.groupMetadataCache.keys().next().value;
             if (oldestKey) this.groupMetadataCache.delete(oldestKey);
           }
@@ -1052,13 +1084,21 @@ class WhatsAppBotManager extends EventEmitter {
   private scheduleAuthSyncNotification(): void {
     if (this.status !== 'connected') return;
     if (this.authSyncTimer) return;
+    const elapsed =
+      this.lastAuthSyncEmittedAt > 0
+        ? Date.now() - this.lastAuthSyncEmittedAt
+        : AUTH_SYNC_THROTTLE_MS;
+    const delayMs = elapsed >= AUTH_SYNC_THROTTLE_MS ? 2_500 : AUTH_SYNC_THROTTLE_MS - elapsed;
     this.authSyncTimer = setTimeout(() => {
       this.authSyncTimer = null;
       if (this.status === 'connected' && this.hasRegisteredSession()) {
+        this.lastAuthSyncEmittedAt = Date.now();
+        this.cachedAuthBundle = null;
         this.authSyncVersion += 1;
         this.emitUpdate();
       }
-    }, 1_200);
+    }, delayMs);
+    this.authSyncTimer.unref?.();
   }
 
   private queueSaveCreds(expectedGen: number, fn: () => Promise<void>): Promise<void> {
@@ -1154,6 +1194,7 @@ class WhatsAppBotManager extends EventEmitter {
   }
 
   private wipeAuthDir(): void {
+    this.cachedAuthBundle = null;
     try {
       if (fs.existsSync(AUTH_DIR)) {
         fs.rmSync(AUTH_DIR, { recursive: true, force: true });
@@ -1179,34 +1220,114 @@ class WhatsAppBotManager extends EventEmitter {
     }
   }
 
+  private selectAuthBackupEntries(entries: string[]): string[] {
+    const coreFiles: string[] = [];
+    const preKeys: Array<{ name: string; num: number }> = [];
+
+    for (const name of entries) {
+      if (!name.endsWith('.json')) continue;
+      if (name.startsWith('pre-key-')) {
+        const numMatch = /(\d+)\.json$/.exec(name);
+        preKeys.push({ name, num: numMatch ? Number(numMatch[1]) : 0 });
+      } else {
+        coreFiles.push(name);
+      }
+    }
+
+    if (preKeys.length <= MAX_BACKUP_PREKEYS) {
+      return [...coreFiles, ...preKeys.map((p) => p.name)];
+    }
+
+    preKeys.sort((a, b) => b.num - a.num);
+    return [...coreFiles, ...preKeys.slice(0, MAX_BACKUP_PREKEYS).map((p) => p.name)];
+  }
+
   async exportAuthBundleAsync(): Promise<{
     files: Record<string, string>;
     phone: string | null;
     name: string | null;
   } | null> {
-    await this.activeSaveCredsQueue.catch(() => {});
-    return this.exportAuthBundle();
-  }
+    if (
+      this.cachedAuthBundle &&
+      Date.now() - this.cachedAuthBundle.createdAt < AUTH_BUNDLE_CACHE_TTL_MS
+    ) {
+      return this.cachedAuthBundle.data;
+    }
 
-  exportAuthBundle(): { files: Record<string, string>; phone: string | null; name: string | null } | null {
-    if (!this.hasRegisteredSession() || !fs.existsSync(AUTH_DIR)) {
+    await this.activeSaveCredsQueue.catch(() => {});
+    if (!this.hasRegisteredSession()) {
       return null;
     }
-    const files: Record<string, string> = {};
-    const entries = fs.readdirSync(AUTH_DIR);
-    for (const name of entries) {
-      if (!name.endsWith('.json')) continue;
-      const fullPath = path.join(AUTH_DIR, name);
-      if (fs.statSync(fullPath).isFile()) {
-        files[name] = fs.readFileSync(fullPath, 'utf-8');
-      }
+
+    let entries: string[];
+    try {
+      entries = await fs.promises.readdir(AUTH_DIR);
+    } catch {
+      return null;
     }
+
+    const selected = this.selectAuthBackupEntries(entries);
+    const files: Record<string, string> = {};
+
+    // Read auth files asynchronously in small batches so Node's event loop stays responsive
+    const BATCH_SIZE = 32;
+    for (let i = 0; i < selected.length; i += BATCH_SIZE) {
+      const batch = selected.slice(i, i + BATCH_SIZE);
+      await Promise.all(
+        batch.map(async (name) => {
+          const fullPath = path.join(AUTH_DIR, name);
+          try {
+            const st = await fs.promises.stat(fullPath);
+            if (st.isFile()) {
+              files[name] = await fs.promises.readFile(fullPath, 'utf-8');
+            }
+          } catch {
+            // ignore file removed concurrently during Signal ratchet
+          }
+        }),
+      );
+    }
+
     if (!files['creds.json']) return null;
-    return {
+    const bundle = {
       files,
       phone: this.connectedPhone,
       name: this.connectedName,
     };
+    this.cachedAuthBundle = { data: bundle, createdAt: Date.now() };
+    return bundle;
+  }
+
+  exportAuthBundle(): { files: Record<string, string>; phone: string | null; name: string | null } | null {
+    if (
+      this.cachedAuthBundle &&
+      Date.now() - this.cachedAuthBundle.createdAt < AUTH_BUNDLE_CACHE_TTL_MS
+    ) {
+      return this.cachedAuthBundle.data;
+    }
+    if (!this.hasRegisteredSession() || !fs.existsSync(AUTH_DIR)) {
+      return null;
+    }
+    const files: Record<string, string> = {};
+    const selected = this.selectAuthBackupEntries(fs.readdirSync(AUTH_DIR));
+    for (const name of selected) {
+      const fullPath = path.join(AUTH_DIR, name);
+      try {
+        if (fs.statSync(fullPath).isFile()) {
+          files[name] = fs.readFileSync(fullPath, 'utf-8');
+        }
+      } catch {
+        // ignore missing file
+      }
+    }
+    if (!files['creds.json']) return null;
+    const bundle = {
+      files,
+      phone: this.connectedPhone,
+      name: this.connectedName,
+    };
+    this.cachedAuthBundle = { data: bundle, createdAt: Date.now() };
+    return bundle;
   }
 
   async restoreAuthBundle(files: Record<string, string>): Promise<void> {
@@ -1329,8 +1450,13 @@ class WhatsAppBotManager extends EventEmitter {
       clearInterval(this.supervisorTimer);
       this.supervisorTimer = null;
     }
+    if (this.emitUpdateTimer) {
+      clearTimeout(this.emitUpdateTimer);
+      this.emitUpdateTimer = null;
+    }
     await this.closeCurrentSocketSilently(true, false);
     await withTimeout(this.activeSaveCredsQueue, 2_000, 'saveCreds shutdown timeout').catch(() => {});
+    configStore.flushSync();
   }
 
   async initOnBoot(): Promise<void> {
@@ -1841,6 +1967,8 @@ class WhatsAppBotManager extends EventEmitter {
           // Flush latest auth creds to disk before notifying UI backup sync
           void this.queueSaveCreds(myGen, () => saveCreds()).then(() => {
             if (myGen === this.generation && !this.isIntentionalClose && this.status === 'connected') {
+              this.lastAuthSyncEmittedAt = Date.now();
+              this.cachedAuthBundle = null;
               this.authSyncVersion += 1;
               this.emitUpdate();
             }
@@ -2141,16 +2269,16 @@ class WhatsAppBotManager extends EventEmitter {
   private rememberBotMessage(id?: string | null, message?: proto.IMessage | null): void {
     if (!id) return;
     this.sentByBotIds.add(id);
-    if (this.sentByBotIds.size > 1000) {
+    if (this.sentByBotIds.size > 400) {
       const first = this.sentByBotIds.values().next().value;
       if (first) this.sentByBotIds.delete(first);
     }
     if (message) {
       const now = Date.now();
       this.sentMessageStore.set(id, { message, savedAt: now });
-      if (this.sentMessageStore.size > 250) {
+      if (this.sentMessageStore.size > 80) {
         for (const [msgId, entry] of this.sentMessageStore.entries()) {
-          if (now - entry.savedAt >= SENT_MESSAGE_TTL_MS || this.sentMessageStore.size > 200) {
+          if (now - entry.savedAt >= SENT_MESSAGE_TTL_MS || this.sentMessageStore.size > 60) {
             this.sentMessageStore.delete(msgId);
           } else {
             break;
@@ -2169,9 +2297,9 @@ class WhatsAppBotManager extends EventEmitter {
       return true;
     }
     this.processedMessageIds.set(key, now);
-    if (this.processedMessageIds.size > 3000) {
+    if (this.processedMessageIds.size > 1200) {
       for (const [entryKey, ts] of this.processedMessageIds.entries()) {
-        if (now - ts >= MESSAGE_DEDUPE_TTL_MS || this.processedMessageIds.size > 2000) {
+        if (now - ts >= MESSAGE_DEDUPE_TTL_MS || this.processedMessageIds.size > 800) {
           this.processedMessageIds.delete(entryKey);
         } else {
           break;
@@ -2188,7 +2316,7 @@ class WhatsAppBotManager extends EventEmitter {
       return true;
     }
     this.recentRequestFingerprints.set(fingerprint, now);
-    if (this.recentRequestFingerprints.size > 500) {
+    if (this.recentRequestFingerprints.size > 200) {
       for (const [entryKey, ts] of this.recentRequestFingerprints.entries()) {
         if (now - ts >= REQUEST_FINGERPRINT_TTL_MS) {
           this.recentRequestFingerprints.delete(entryKey);
@@ -2219,7 +2347,7 @@ class WhatsAppBotManager extends EventEmitter {
       const meta = await withTimeout(sock.groupMetadata(groupJid), 10_000, 'groupMetadata timeout');
       if (meta) {
         this.groupMetadataCache.set(groupJid, { meta, fetchedAt: Date.now() });
-        if (this.groupMetadataCache.size > 200) {
+        if (this.groupMetadataCache.size > 100) {
           const oldestKey = this.groupMetadataCache.keys().next().value;
           if (oldestKey) this.groupMetadataCache.delete(oldestKey);
         }
@@ -2741,7 +2869,7 @@ class WhatsAppBotManager extends EventEmitter {
 
     const logId = crypto.randomUUID();
     try {
-      let mediaBuffer: Buffer;
+      let mediaBuffer: Buffer | null = null;
       let ext = 'mp4';
 
       if (socialUrlToDownload) {
@@ -2797,7 +2925,7 @@ class WhatsAppBotManager extends EventEmitter {
           key: mediaDownloadKey,
           message: mediaMessageContainer!,
         };
-        const stickerRawBuf = await this.downloadWhatsappMediaWithRetry(
+        let stickerRawBuf: Buffer | null = await this.downloadWhatsappMediaWithRetry(
           sock,
           stickerDownloadMsg,
           signal,
@@ -2808,6 +2936,7 @@ class WhatsAppBotManager extends EventEmitter {
           cropSquare: config.cropSquare,
           signal,
         });
+        stickerRawBuf = null;
         if (signal.aborted || this.isIntentionalClose || this.sock !== sock) return;
 
         if (matchedCmd === 'sticker_audio') {
@@ -2883,8 +3012,9 @@ class WhatsAppBotManager extends EventEmitter {
             mediaMessageContainer?.imageMessage?.fileLength,
         );
         if (reportedBytes > MAX_WA_MEDIA_BYTES) {
+          const maxMb = Math.round(MAX_WA_MEDIA_BYTES / (1024 * 1024));
           throw new Error(
-            'Esse vídeo é muito grande (máx. 60 MB). Envie um vídeo menor ou corte um trecho de até 10 segundos.',
+            `Esse vídeo é muito grande (máx. ${maxMb} MB). Envie um vídeo menor ou corte um trecho de até 10 segundos.`,
           );
         }
 
@@ -2904,13 +3034,18 @@ class WhatsAppBotManager extends EventEmitter {
         );
       }
 
-      if (signal.aborted || this.isIntentionalClose || this.sock !== sock) return;
+      if (signal.aborted || this.isIntentionalClose || this.sock !== sock) {
+        mediaBuffer = null;
+        return;
+      }
 
       if (matchedCmd === 'audio_only') {
         if (mediaType === 'image') {
+          mediaBuffer = null;
           throw new Error('Imagens não possuem faixa de áudio. Envie um vídeo ou link para extrair o som.');
         }
-        const audRes = await extractAudioOnly(mediaBuffer, ext, 60, signal);
+        const audRes = await extractAudioOnly(mediaBuffer!, ext, 60, signal);
+        mediaBuffer = null;
         if (signal.aborted || this.isIntentionalClose || this.sock !== sock) return;
         const sentAudio = await withTimeout(
           sock.sendMessage(
@@ -2941,17 +3076,19 @@ class WhatsAppBotManager extends EventEmitter {
         });
       } else if (mediaType === 'image') {
         if (matchedCmd === 'sticker_audio' && config.strictAudioProtection) {
+          mediaBuffer = null;
           throw new Error(
             `Para fazer figurinha com som, mencione um vídeo ou envie um link do Instagram, X (Twitter) ou TikTok. Para foto ou GIF sem áudio, use ${config.prefix}${config.cmdStickerOnly}.`,
           );
         }
 
-        const imgRes = await imageToWebpSticker(mediaBuffer, ext === 'mp4' ? 'jpg' : ext, {
+        const imgRes = await imageToWebpSticker(mediaBuffer!, ext === 'mp4' ? 'jpg' : ext, {
           packName: config.packName,
           authorName: config.authorName,
           cropSquare: config.cropSquare,
           signal,
         });
+        mediaBuffer = null;
 
         if (signal.aborted || this.isIntentionalClose || this.sock !== sock) return;
 
@@ -2979,7 +3116,7 @@ class WhatsAppBotManager extends EventEmitter {
           (config.alwaysSendAudioWithVideoSticker || config.strictAudioProtection);
         const strictAudio = matchedCmd === 'sticker_audio' && config.strictAudioProtection;
 
-        const vidRes = await videoToStickerAndAudio(mediaBuffer, ext, {
+        const vidRes = await videoToStickerAndAudio(mediaBuffer!, ext, {
           packName: config.packName,
           authorName: config.authorName,
           maxDurationSec: config.maxDurationSec,
@@ -2990,6 +3127,7 @@ class WhatsAppBotManager extends EventEmitter {
           stickerOnlyCommand: `${config.prefix || '!'}${config.cmdStickerOnly}`,
           signal,
         });
+        mediaBuffer = null;
 
         if (signal.aborted || this.isIntentionalClose || this.sock !== sock) return;
 

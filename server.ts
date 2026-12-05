@@ -58,7 +58,7 @@ function sanitizeExt(filename: string, mimetype: string): string {
 async function cleanupOldPreviews(): Promise<void> {
   try {
     const entries = await fs.promises.readdir(PREVIEWS_DIR);
-    const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+    const cutoff = Date.now() - 45 * 60 * 1000;
     await Promise.all(
       entries.map(async (name) => {
         const fullPath = path.join(PREVIEWS_DIR, name);
@@ -80,9 +80,9 @@ async function cleanupOldPreviews(): Promise<void> {
 async function startServer(): Promise<void> {
   const app = express();
   const restoreJsonParser = express.json({ limit: '50mb' });
-  const standardJsonParser = express.json({ limit: '2mb' });
+  const standardJsonParser = express.json({ limit: '1mb' });
   app.use((req, res, next) => {
-    if (req.path === '/api/whatsapp/session-restore') {
+    if (req.path === '/api/whatsapp/session-restore' || req.path === '/api/bot/metrics-restore') {
       restoreJsonParser(req, res, next);
       return;
     }
@@ -103,8 +103,12 @@ async function startServer(): Promise<void> {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
+    let lastSentJson = '';
     const sendSnapshot = (snapshot: BotStateSnapshot) => {
-      res.write(`data: ${JSON.stringify(snapshot)}\n\n`);
+      const serialized = JSON.stringify(snapshot);
+      if (serialized === lastSentJson) return;
+      lastSentJson = serialized;
+      res.write(`data: ${serialized}\n\n`);
     };
 
     sendSnapshot(whatsappManager.getSnapshot());
@@ -735,7 +739,7 @@ async function startServer(): Promise<void> {
     void cleanupOldPreviews();
     setInterval(() => {
       void cleanupOldPreviews();
-    }, 30 * 60 * 1000).unref();
+    }, 15 * 60 * 1000).unref();
     void whatsappManager.initOnBoot();
   });
 }
