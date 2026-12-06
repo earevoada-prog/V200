@@ -629,6 +629,9 @@ export default function App() {
       evtSource.onopen = () => {
         lastSseActivityAt = Date.now();
       };
+      evtSource.addEventListener('ping', () => {
+        lastSseActivityAt = Date.now();
+      });
       evtSource.onmessage = (event) => {
         lastSseActivityAt = Date.now();
         try {

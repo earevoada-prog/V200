@@ -672,19 +672,29 @@ class MemoryTtlCache implements PossiblyExtendedCacheStore {
       this.store.delete(key);
       return undefined;
     }
+    this.store.delete(key);
+    this.store.set(key, entry);
     return entry.value as T;
   }
 
   set<T>(key: string, value: T): boolean {
+    const now = Date.now();
     if (this.store.has(key)) {
       this.store.delete(key);
     } else if (this.store.size >= this.maxEntries) {
-      const oldestKey = this.store.keys().next().value;
-      if (oldestKey !== undefined) {
-        this.store.delete(oldestKey);
+      for (const [entryKey, entryVal] of this.store.entries()) {
+        if (entryVal.expiresAt <= now) {
+          this.store.delete(entryKey);
+        }
+      }
+      if (this.store.size >= this.maxEntries) {
+        const oldestKey = this.store.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.store.delete(oldestKey);
+        }
       }
     }
-    this.store.set(key, { value, expiresAt: Date.now() + this.ttlMs });
+    this.store.set(key, { value, expiresAt: now + this.ttlMs });
     return true;
   }
 
@@ -1731,9 +1741,8 @@ class WhatsAppBotManager extends EventEmitter {
   }
 
   async connectWithQr(): Promise<void> {
-    if (!this.hasRegisteredSession()) {
-      this.wipeAuthDir();
-    }
+    this.clearReconnectTimer();
+    this.clearConnectingTimer();
     this.pauseAutoRestore = false;
     this.sessionInvalidated = false;
     this.reconnectAttempts = 0;
@@ -1743,7 +1752,7 @@ class WhatsAppBotManager extends EventEmitter {
     this.pendingPairingPhone = null;
     this.pairingCode = null;
     this.pairingPhone = null;
-    await this.startSocket({ mode: 'qr' });
+    await this.startSocket({ mode: 'qr', wipeAuth: 'ifUnregistered' });
   }
 
   async connectWithPairingCode(rawPhone: string): Promise<string> {
@@ -1752,8 +1761,8 @@ class WhatsAppBotManager extends EventEmitter {
       throw new Error('Informe o número completo com DDI e DDD (ex: 5511999999999).');
     }
 
-    // Pairing code requires a fresh unregistered session
-    this.wipeAuthDir();
+    this.clearReconnectTimer();
+    this.clearConnectingTimer();
     this.pauseAutoRestore = false;
     this.sessionInvalidated = false;
     this.reconnectAttempts = 0;
@@ -1766,14 +1775,27 @@ class WhatsAppBotManager extends EventEmitter {
     this.qrDataUrl = null;
     this.lastError = null;
 
-    await this.startSocket({ mode: 'pairing', phoneDigits: digits });
+    // Pairing code requires a fresh unregistered session, wiped after tearing down any old socket
+    await this.startSocket({ mode: 'pairing', phoneDigits: digits, wipeAuth: 'always' });
+
+    if (this.pairingCode) {
+      return this.pairingCode;
+    }
+    if (this.status === 'error' && this.lastError) {
+      throw new Error(this.lastError);
+    }
 
     // Wait up to 20 seconds for Baileys to return the pairing code
     return new Promise<string>((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.off('state', onState);
-        reject(new Error(this.lastError || 'Tempo esgotado ao aguardar o código de pareamento do WhatsApp.'));
+        reject(
+          new Error(
+            this.lastError || 'Tempo esgotado ao aguardar o código de pareamento do WhatsApp.',
+          ),
+        );
       }, 20_000);
+      timeout.unref?.();
 
       const onState = (snapshot: BotStateSnapshot) => {
         if (snapshot.pairingCode) {
@@ -1790,6 +1812,11 @@ class WhatsAppBotManager extends EventEmitter {
       if (this.pairingCode) {
         clearTimeout(timeout);
         resolve(this.pairingCode);
+        return;
+      }
+      if (this.status === 'error' && this.lastError) {
+        clearTimeout(timeout);
+        reject(new Error(this.lastError));
         return;
       }
 
@@ -1951,7 +1978,11 @@ class WhatsAppBotManager extends EventEmitter {
     }
   }
 
-  private startSocket(options: { mode: 'qr' | 'pairing' | 'resume'; phoneDigits?: string }): Promise<void> {
+  private startSocket(options: {
+    mode: 'qr' | 'pairing' | 'resume';
+    phoneDigits?: string;
+    wipeAuth?: 'always' | 'ifUnregistered';
+  }): Promise<void> {
     // Bump generation synchronously so any older pending or in-flight start bails out immediately
     this.generation += 1;
     const requestedGen = this.generation;
@@ -1964,10 +1995,15 @@ class WhatsAppBotManager extends EventEmitter {
   }
 
   private async startSocketInternal(
-    options: { mode: 'qr' | 'pairing' | 'resume'; phoneDigits?: string },
+    options: {
+      mode: 'qr' | 'pairing' | 'resume';
+      phoneDigits?: string;
+      wipeAuth?: 'always' | 'ifUnregistered';
+    },
     requestedGen: number,
   ): Promise<void> {
-    const preserveQueue = options.mode === 'resume' && this.hasRegisteredSession();
+    const preserveQueue =
+      options.mode === 'resume' && !options.wipeAuth && this.hasRegisteredSession();
     await this.closeCurrentSocketSilently(false, preserveQueue);
     if (requestedGen !== this.generation) {
       // Another startSocket or disconnect call superseded this start while tearing down
@@ -1977,6 +2013,13 @@ class WhatsAppBotManager extends EventEmitter {
     const myGen = requestedGen;
     this.isIntentionalClose = false;
     this.pairingRequestedForSocket = false;
+    if (options.mode === 'pairing' && options.phoneDigits) {
+      this.pendingPairingPhone = options.phoneDigits;
+      this.pairingPhone = `+${options.phoneDigits}`;
+    } else if (options.mode === 'qr') {
+      this.pendingPairingPhone = null;
+      this.pairingPhone = null;
+    }
     this.status = 'connecting';
     this.connectingStartedAt = Date.now();
     this.lastError = null;
@@ -2013,6 +2056,13 @@ class WhatsAppBotManager extends EventEmitter {
 
       await withTimeout(this.activeSaveCredsQueue, 5_000, 'saveCreds timeout').catch(() => {});
       if (myGen !== this.generation) return;
+
+      if (
+        options.wipeAuth === 'always' ||
+        (options.wipeAuth === 'ifUnregistered' && !this.hasRegisteredSession())
+      ) {
+        this.wipeAuthDir();
+      }
 
       const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
       const version = await this.getBaileysVersion();
@@ -2078,7 +2128,7 @@ class WhatsAppBotManager extends EventEmitter {
         this.enableTcpKeepAlive(sock);
       };
       const onWsClose = () => {
-        setTimeout(() => {
+        const closeTimer = setTimeout(() => {
           if (
             myGen === this.generation &&
             !this.isIntentionalClose &&
@@ -2094,6 +2144,7 @@ class WhatsAppBotManager extends EventEmitter {
             this.recoverDeadSocket(sock, true);
           }
         }, 3_000);
+        closeTimer.unref?.();
       };
       const onAckErrorFrame = (nodeUnknown: unknown) => {
         if (myGen !== this.generation || this.isIntentionalClose) return;
@@ -2251,8 +2302,14 @@ class WhatsAppBotManager extends EventEmitter {
             statusCode === DisconnectReason.forbidden ||
             statusCode === DisconnectReason.multideviceMismatch
           ) {
+            this.clearReconnectTimer();
+            this.clearConnectingTimer();
+            this.clearConnectionStableTimer();
+            this.clearAuthSyncTimer();
+            this.clearPendingWelcomeBatches();
+            this.generation += 1;
+            const invalidatedGen = this.generation;
             this.clearQueue();
-            this.wipeAuthDir();
             this.sock = null;
             this.reconnectAttempts = 0;
             this.restartRequiredCount = 0;
@@ -2271,6 +2328,11 @@ class WhatsAppBotManager extends EventEmitter {
                 : statusCode === DisconnectReason.multideviceMismatch
                   ? 'Sessão incompatível com os aparelhos conectados. Faça um novo pareamento.'
                   : 'Sessão desconectada no celular. Faça um novo pareamento.';
+            await this.activeSaveCredsQueue.catch(() => {});
+            if (this.generation !== invalidatedGen) {
+              return;
+            }
+            this.wipeAuthDir();
             this.emitUpdate();
             return;
           }

@@ -70,14 +70,20 @@ class ConfigStore {
   private saveQueued = false;
   private dirty = false;
 
+  private storeRevision = 0;
+
   constructor() {
     ensureDirs();
     this.data = this.load();
   }
 
+  private isWelcomeLog(command?: string): boolean {
+    return typeof command === 'string' && command.startsWith('Boas-vindas');
+  }
+
   private deriveCountersFromLogs(logs: ConversionLogItem[]): PersistedCounters {
     const stickerSuccesses = logs.filter(
-      (item) => item.status === 'success' && item.command !== 'Boas-vindas',
+      (item) => item.status === 'success' && !this.isWelcomeLog(item.command),
     );
     return {
       totalWithAudio: stickerSuccesses.filter((item) => item.hasAudio).length,
@@ -148,6 +154,7 @@ class ConfigStore {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
+    this.storeRevision += 1;
     this.saveQueued = false;
     this.dirty = false;
     ensureDirs();
@@ -157,6 +164,7 @@ class ConfigStore {
   }
 
   private scheduleAsyncSave(delayMs = 250): void {
+    this.storeRevision += 1;
     this.dirty = true;
     if (this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
@@ -176,11 +184,17 @@ class ConfigStore {
       do {
         this.saveQueued = false;
         this.dirty = false;
+        const capturedRevision = this.storeRevision;
+        const serialized = JSON.stringify(this.data);
         try {
           ensureDirs();
           const tmpFile = `${STORE_FILE}.${process.pid}.async.tmp`;
-          await fs.promises.writeFile(tmpFile, JSON.stringify(this.data), 'utf-8');
-          await fs.promises.rename(tmpFile, STORE_FILE);
+          await fs.promises.writeFile(tmpFile, serialized, 'utf-8');
+          if (capturedRevision === this.storeRevision) {
+            await fs.promises.rename(tmpFile, STORE_FILE);
+          } else {
+            await fs.promises.unlink(tmpFile).catch(() => {});
+          }
         } catch (err) {
           console.error('[FigZap] Falha ao salvar store em disco:', err);
         }
@@ -241,7 +255,7 @@ class ConfigStore {
 
   addLog(entry: ConversionLogItem): ConversionLogItem[] {
     this.data.logs = [entry, ...this.data.logs].slice(0, MAX_RETAINED_LOGS);
-    if (entry.command !== 'Boas-vindas') {
+    if (!this.isWelcomeLog(entry.command)) {
       if (entry.status === 'success') {
         if (entry.hasAudio) {
           this.data.counters.totalWithAudio += 1;
@@ -299,7 +313,7 @@ class ConfigStore {
       : [];
 
     const stickerLogs = incomingLogs.filter(
-      (item) => item.status === 'success' && item.command !== 'Boas-vindas',
+      (item) => item.status === 'success' && !this.isWelcomeLog(item.command),
     );
     const derivedWithAudio = stickerLogs.filter((item) => item.hasAudio).length;
     const derivedWithoutAudio = stickerLogs.filter((item) => !item.hasAudio).length;
@@ -363,7 +377,7 @@ class ConfigStore {
   getStats(): BotStats {
     const logs = this.data.logs;
     const stickerSuccesses = logs.filter(
-      (item) => item.status === 'success' && item.command !== 'Boas-vindas',
+      (item) => item.status === 'success' && !this.isWelcomeLog(item.command),
     );
     const { totalWithAudio, totalWithoutAudio, totalErrors } = this.data.counters;
     const videoDurations = stickerSuccesses

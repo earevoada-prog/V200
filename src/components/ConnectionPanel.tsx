@@ -210,7 +210,7 @@ export function ConnectionPanel({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `figzap_sessao_${(savedSession.phone || 'bot').replace(/\D/g, '') || 'whatsapp'}.json`;
+    a.download = `neitan_studio_sessao_${(savedSession.phone || 'bot').replace(/\D/g, '') || 'whatsapp'}.json`;
     a.click();
     URL.revokeObjectURL(url);
   }

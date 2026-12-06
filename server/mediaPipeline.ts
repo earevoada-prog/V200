@@ -484,7 +484,8 @@ export async function imageToWebpSticker(
   }
 
   const tempId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-  const inputPath = path.join(os.tmpdir(), `figzap_img_in_${tempId}.${ext || 'png'}`);
+  const safeExt = (ext || 'png').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'png';
+  const inputPath = path.join(os.tmpdir(), `figzap_img_in_${tempId}.${safeExt}`);
   const outputPath = path.join(os.tmpdir(), `figzap_img_out_${tempId}.webp`);
 
   try {
@@ -629,7 +630,8 @@ export async function videoToStickerAndAudio(
   const { signal } = options;
   return withFfmpegSlot(async () => {
     const tempId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-    const rawInputPath = path.join(os.tmpdir(), `figzap_vid_in_${tempId}.${ext || 'mp4'}`);
+    const safeExt = (ext || 'mp4').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'mp4';
+    const rawInputPath = path.join(os.tmpdir(), `figzap_vid_in_${tempId}.${safeExt}`);
     const normalizedPath = path.join(os.tmpdir(), `figzap_vid_norm_${tempId}.mp4`);
     const outputWebpPath = path.join(os.tmpdir(), `figzap_vid_out_${tempId}.webp`);
     const outputOggPath = path.join(os.tmpdir(), `figzap_vid_out_${tempId}.ogg`);
@@ -808,6 +810,7 @@ export async function videoToStickerAndAudio(
           // Combined pass failed (e.g. unusual stream/VFR/filter); fall through to separate + recovery passes
           chosenWebpBuffer = null;
           audioExtractedInCombinedPass = false;
+          await fs.promises.unlink(outputOggPath).catch(() => {});
         }
       }
 
@@ -1262,7 +1265,8 @@ export async function extractAudioOnly(
 ): Promise<{ oggBuffer: Buffer; durationSec: number; audioSizeKb: number }> {
   return withAudioSlot(async () => {
     const tempId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-    const inputPath = path.join(os.tmpdir(), `figzap_aud_in_${tempId}.${ext || 'mp4'}`);
+    const safeExt = (ext || 'mp4').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'mp4';
+    const inputPath = path.join(os.tmpdir(), `figzap_aud_in_${tempId}.${safeExt}`);
     const outputOggPath = path.join(os.tmpdir(), `figzap_aud_out_${tempId}.ogg`);
 
     try {

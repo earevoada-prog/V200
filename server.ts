@@ -120,7 +120,7 @@ async function startServer(): Promise<void> {
     whatsappManager.on('state', onState);
 
     const heartbeat = setInterval(() => {
-      res.write(': keepalive\n\n');
+      res.write('event: ping\ndata: 1\n\n');
     }, 12000);
 
     req.on('close', () => {

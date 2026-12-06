@@ -271,6 +271,7 @@ async function fetchWithRetry(
         signal: combineAbortSignals(timeoutMs, signal),
       });
       if (resp.status >= 500 && attempt < retries) {
+        await resp.body?.cancel().catch(() => {});
         await sleep(300 * (attempt + 1));
         continue;
       }
@@ -502,10 +503,12 @@ async function downloadMediaBuffer(
     assertSafePublicUrl(resp.url);
   }
   if (!resp.ok) {
+    await resp.body?.cancel().catch(() => {});
     throw new Error(`Falha ao baixar mídia (${resp.status}).`);
   }
   const declaredLen = Number(resp.headers.get('content-length') || 0);
   if (Number.isFinite(declaredLen) && declaredLen > MAX_SOCIAL_DOWNLOAD_BYTES) {
+    await resp.body?.cancel().catch(() => {});
     throw new Error('O arquivo de mídia ultrapassa o limite máximo de 60 MB.');
   }
   const contentType = (resp.headers.get('content-type') || '').toLowerCase();
@@ -1427,7 +1430,10 @@ async function resolveTikTokViaOembed(
       },
     );
     const ct = (resp.headers.get('content-type') || '').toLowerCase();
-    if (!resp.ok || !ct.includes('json')) return null;
+    if (!resp.ok || !ct.includes('json')) {
+      await resp.body?.cancel().catch(() => {});
+      return null;
+    }
     const data = (await resp.json()) as {
       embed_product_id?: string;
       author_unique_id?: string;
@@ -1798,6 +1804,7 @@ async function downloadFromTikTok(
       });
       const ct = (tnMetaResp.headers.get('content-type') || '').toLowerCase();
       if (!tnMetaResp.ok || !ct.includes('text/html')) {
+        await tnMetaResp.body?.cancel().catch(() => {});
         throw new Error('tnktok metadata unavailable');
       }
       const html = await tnMetaResp.text();
@@ -1924,7 +1931,12 @@ async function downloadFromTikTok(
     for (const apiTargetUrl of urlsToQuery) {
       let resp = await queryTikwm(apiTargetUrl);
       let ct = (resp.headers.get('content-type') || '').toLowerCase();
-      json = resp.ok && ct.includes('json') ? ((await resp.json()) as TikwmJson) : null;
+      if (resp.ok && ct.includes('json')) {
+        json = (await resp.json()) as TikwmJson;
+      } else {
+        await resp.body?.cancel().catch(() => {});
+        json = null;
+      }
 
       if (
         resp.status === 429 ||
@@ -1932,7 +1944,12 @@ async function downloadFromTikTok(
       ) {
         resp = await queryTikwm(apiTargetUrl);
         ct = (resp.headers.get('content-type') || '').toLowerCase();
-        json = resp.ok && ct.includes('json') ? ((await resp.json()) as TikwmJson) : null;
+        if (resp.ok && ct.includes('json')) {
+          json = (await resp.json()) as TikwmJson;
+        } else {
+          await resp.body?.cancel().catch(() => {});
+          json = null;
+        }
       }
 
       if (json?.code === 0 && json.data) {
@@ -1997,6 +2014,8 @@ async function downloadFromTikTok(
       if (pageResp.ok) {
         const html = await pageResp.text();
         parsedHtml = extractFromTikTokHtml(html);
+      } else {
+        await pageResp.body?.cancel().catch(() => {});
       }
     }
 
