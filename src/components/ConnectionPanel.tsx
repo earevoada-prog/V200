@@ -23,7 +23,7 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import type { SavedLocalSession } from '../App.tsx';
 import type { BotConfig, BotStateSnapshot } from '../types/bot.ts';
 
@@ -41,7 +41,7 @@ interface ConnectionPanelProps {
   onNavigateWelcome: () => void;
 }
 
-export function ConnectionPanel({
+export const ConnectionPanel = memo(function ConnectionPanel({
   botState,
   savedSession,
   onStartQr,
@@ -928,4 +928,4 @@ export function ConnectionPanel({
       </section>
     </div>
   );
-}
+});

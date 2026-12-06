@@ -7,7 +7,7 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { ConnectionPanel } from './components/ConnectionPanel.tsx';
 import type { BotConfig, BotStateSnapshot, BotStats, ConversionLogItem } from './types/bot.ts';
 
@@ -174,6 +174,7 @@ function getStatusInfo(state: BotStateSnapshot): {
 
 const SESSION_STORAGE_KEY = 'figzap_wa_session_backup';
 const METRICS_STORAGE_KEY = 'figzap_metrics_backup';
+const CONFIG_CACHE_KEY = 'figzap_config_cache';
 const AUTO_RESTORE_PAUSED_KEY = 'figzap_auto_restore_paused';
 const IDB_NAME = 'figzap_session_db';
 const IDB_STORE = 'backups';
@@ -235,10 +236,29 @@ function readLocalMetricsBackup(): SavedMetricsBackup | null {
   return null;
 }
 
+function readLocalConfigCache(): Partial<BotConfig> | null {
+  try {
+    const raw = localStorage.getItem(CONFIG_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<BotConfig>;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalConfigCache(config?: Partial<BotConfig> | null): void {
+  if (!config || typeof config !== 'object') return;
+  try {
+    localStorage.setItem(CONFIG_CACHE_KEY, JSON.stringify(config));
+  } catch {
+    // ignore storage quota issues
+  }
+}
+
 function buildInitialSnapshot(): BotStateSnapshot {
   const cachedMetrics = readLocalMetricsBackup();
-  const cachedSession = readLocalStorageBackup();
-  const cachedConfig = cachedMetrics?.config || cachedSession?.config;
+  const cachedConfig = cachedMetrics?.config || readLocalConfigCache();
   const mergedConfig = cachedConfig
     ? { ...INITIAL_SNAPSHOT.config, ...cachedConfig }
     : INITIAL_SNAPSHOT.config;
@@ -398,6 +418,9 @@ async function readSavedMetricsAsync(): Promise<SavedMetricsBackup | null> {
 }
 
 async function writeSavedMetricsAsync(backup: SavedMetricsBackup): Promise<void> {
+  if (backup.config) {
+    writeLocalConfigCache(backup.config);
+  }
   const db = await openSessionIdb();
   if (db) {
     await new Promise<void>((resolve) => {
@@ -445,9 +468,7 @@ async function clearSavedMetricsAsync(): Promise<void> {
 export default function App() {
   const [activeSection, setActiveSection] = useState<ActiveSection>('connection');
   const [botState, setBotState] = useState<BotStateSnapshot>(() => buildInitialSnapshot());
-  const [savedSession, setSavedSession] = useState<SavedLocalSession | null>(() =>
-    readLocalStorageBackup(),
-  );
+  const [savedSession, setSavedSession] = useState<SavedLocalSession | null>(null);
   const [togglingBotPower, setTogglingBotPower] = useState(false);
   const autoRestoreInFlightRef = useRef(false);
   const lastAutoRestoreAttemptRef = useRef(0);
@@ -456,16 +477,39 @@ export default function App() {
   const serverStateSyncedRef = useRef(false);
   const lastSessionBackupFetchRef = useRef(0);
   const lastSyncedPhoneRef = useRef<string | null>(null);
+  const savedSessionRef = useRef<SavedLocalSession | null>(null);
+  const botPausedRef = useRef<boolean>(botState.config.botPaused ?? false);
+  const hasDiskSessionRef = useRef<boolean>(Boolean(botState.hasDiskSession));
+
+  savedSessionRef.current = savedSession;
+  botPausedRef.current = Boolean(botState.config.botPaused);
+  hasDiskSessionRef.current = Boolean(botState.hasDiskSession);
 
   useEffect(() => {
     let active = true;
     void readSavedSessionAsync().then((cached) => {
       if (active && cached) {
         setSavedSession(cached);
+        if (cached.config) {
+          writeLocalConfigCache(cached.config);
+          if (!serverStateSyncedRef.current) {
+            setBotState((prev) => ({
+              ...prev,
+              config: { ...prev.config, ...cached.config },
+            }));
+          }
+        }
       }
     });
+    const preloadTimer = setTimeout(() => {
+      if (active) {
+        void import('./components/HistoryLogs.tsx');
+        void import('./components/WelcomeSettings.tsx');
+      }
+    }, 1000);
     return () => {
       active = false;
+      clearTimeout(preloadTimer);
     };
   }, []);
 
@@ -678,20 +722,25 @@ export default function App() {
 
     connectSse();
 
+    let wakeupTimer: ReturnType<typeof setTimeout> | null = null;
     const handleWakeup = () => {
-      if (!active) return;
-      refreshState();
-      if (
-        !evtSource ||
-        evtSource.readyState === EventSource.CLOSED ||
-        Date.now() - lastSseActivityAt > 35 * 1000
-      ) {
-        if (sseReconnectTimer) {
-          clearTimeout(sseReconnectTimer);
-          sseReconnectTimer = null;
+      if (!active || wakeupTimer) return;
+      wakeupTimer = setTimeout(() => {
+        wakeupTimer = null;
+        if (!active) return;
+        refreshState();
+        if (
+          !evtSource ||
+          evtSource.readyState === EventSource.CLOSED ||
+          Date.now() - lastSseActivityAt > 35 * 1000
+        ) {
+          if (sseReconnectTimer) {
+            clearTimeout(sseReconnectTimer);
+            sseReconnectTimer = null;
+          }
+          connectSse();
         }
-        connectSse();
-      }
+      }, 250);
     };
 
     const handleVisibility = () => {
@@ -725,6 +774,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('focus', handleWakeup);
       window.removeEventListener('online', handleWakeup);
+      if (wakeupTimer) clearTimeout(wakeupTimer);
       if (restoreRetryTimer) clearTimeout(restoreRetryTimer);
       if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
       if (evtSource) evtSource.close();
@@ -845,7 +895,7 @@ export default function App() {
     botState.config,
   ]);
 
-  async function handleStartQr() {
+  const handleStartQr = useCallback(async () => {
     localStorage.removeItem(AUTO_RESTORE_PAUSED_KEY);
     const resp = await fetch('/api/whatsapp/connect/qr', { method: 'POST' });
     const data = (await resp.json()) as { error?: string; state?: BotStateSnapshot };
@@ -853,9 +903,9 @@ export default function App() {
       throw new Error(data.error || 'Não foi possível gerar o QR Code.');
     }
     if (data.state) setBotState(data.state);
-  }
+  }, []);
 
-  async function handleStartPairing(phoneNumber: string) {
+  const handleStartPairing = useCallback(async (phoneNumber: string) => {
     localStorage.removeItem(AUTO_RESTORE_PAUSED_KEY);
     const resp = await fetch('/api/whatsapp/connect/pairing', {
       method: 'POST',
@@ -867,9 +917,9 @@ export default function App() {
       throw new Error(data.error || 'Não foi possível gerar o código de pareamento.');
     }
     if (data.state) setBotState(data.state);
-  }
+  }, []);
 
-  async function handleDisconnect(logout: boolean) {
+  const handleDisconnect = useCallback(async (logout: boolean) => {
     if (logout) {
       await clearSavedSessionAsync();
       localStorage.removeItem(AUTO_RESTORE_PAUSED_KEY);
@@ -887,10 +937,10 @@ export default function App() {
       throw new Error(data.error || 'Não foi possível desconectar.');
     }
     if (data.state) setBotState(data.state);
-  }
+  }, []);
 
-  async function handleRestoreSavedSession(customBundle?: SavedLocalSession) {
-    const target = customBundle || savedSession || (await readSavedSessionAsync());
+  const handleRestoreSavedSession = useCallback(async (customBundle?: SavedLocalSession) => {
+    const target = customBundle || savedSessionRef.current || (await readSavedSessionAsync());
     if (!target?.files) {
       throw new Error('Nenhuma sessão salva encontrada neste navegador.');
     }
@@ -914,15 +964,15 @@ export default function App() {
     await writeSavedSessionAsync(target);
     setSavedSession(target);
     if (data.state) setBotState(data.state);
-  }
+  }, []);
 
-  async function handleReconnect() {
+  const handleReconnect = useCallback(async () => {
     try {
       localStorage.removeItem(AUTO_RESTORE_PAUSED_KEY);
     } catch {
       // ignore storage errors
     }
-    if (botState.hasDiskSession) {
+    if (hasDiskSessionRef.current) {
       const resp = await fetch('/api/whatsapp/reconnect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -933,14 +983,14 @@ export default function App() {
         if (data.state) setBotState(data.state);
         return;
       }
-      if (!savedSession) {
+      if (!savedSessionRef.current) {
         throw new Error(data.error || 'Não foi possível reconectar a sessão do WhatsApp.');
       }
     }
     await handleRestoreSavedSession();
-  }
+  }, [handleRestoreSavedSession]);
 
-  async function handleSaveConfig(next: Partial<BotConfig>) {
+  const handleSaveConfig = useCallback(async (next: Partial<BotConfig>) => {
     const resp = await fetch('/api/bot/config', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -952,33 +1002,36 @@ export default function App() {
     }
     if (data.config) {
       const updatedConfig = data.config;
+      writeLocalConfigCache(updatedConfig);
       setBotState((prev) => ({ ...prev, config: updatedConfig }));
-      if (savedSession) {
-        const nextBundle = { ...savedSession, config: updatedConfig };
+      const currentSaved = savedSessionRef.current;
+      if (currentSaved) {
+        const nextBundle = { ...currentSaved, config: updatedConfig };
         setSavedSession(nextBundle);
         void writeSavedSessionAsync(nextBundle);
       }
     }
-  }
+  }, []);
 
-  async function handleToggleBotPower() {
+  const handleToggleBotPower = useCallback(async () => {
     setTogglingBotPower(true);
     try {
-      await handleSaveConfig({ botPaused: !botState.config.botPaused });
+      await handleSaveConfig({ botPaused: !botPausedRef.current });
     } catch (err) {
       console.warn('Falha ao alternar modo de descanso do bot:', err);
     } finally {
       setTogglingBotPower(false);
     }
-  }
+  }, [handleSaveConfig]);
 
-  async function handleClearLogs() {
+  const handleClearLogs = useCallback(async () => {
     const resp = await fetch('/api/logs', { method: 'DELETE' });
     if (resp.ok) {
       await clearSavedMetricsAsync();
-      if (savedSession) {
+      const currentSaved = savedSessionRef.current;
+      if (currentSaved) {
         const cleanedSession: SavedLocalSession = {
-          ...savedSession,
+          ...currentSaved,
           stats: undefined,
           logs: undefined,
           savedAt: new Date().toISOString(),
@@ -999,7 +1052,9 @@ export default function App() {
         },
       }));
     }
-  }
+  }, []);
+
+  const handleNavigateWelcome = useCallback(() => setActiveSection('welcome'), []);
 
   const currentNav = NAV_ITEMS.find((item) => item.id === activeSection) || NAV_ITEMS[0];
   const statusInfo = getStatusInfo(botState);
@@ -1157,7 +1212,7 @@ export default function App() {
                 onSaveConfig={handleSaveConfig}
                 onToggleBotPower={handleToggleBotPower}
                 togglingBotPower={togglingBotPower}
-                onNavigateWelcome={() => setActiveSection('welcome')}
+                onNavigateWelcome={handleNavigateWelcome}
               />
             )}
 

@@ -1,4 +1,4 @@
-import { execFile } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
@@ -100,6 +100,7 @@ export interface VideoPipelineResult {
   webpBuffer: Buffer;
   oggBuffer: Buffer | null;
   mp3Buffer: Buffer | null;
+  waveform?: Uint8Array;
   durationSec: number;
   hasAudio: boolean;
   audioVerified: boolean;
@@ -156,6 +157,10 @@ export async function probeMedia(
     [
       '-v',
       'quiet',
+      '-analyzeduration',
+      '2000000',
+      '-probesize',
+      '2000000',
       '-print_format',
       'json',
       '-show_format',
@@ -500,8 +505,7 @@ export async function imageToWebpSticker(
     await runFfmpeg(
       [
         '-y',
-        '-threads',
-        '1',
+        ...getFfmpegThreadArgs(),
         '-i',
         inputPath,
         '-frames:v',
@@ -636,6 +640,7 @@ export async function videoToStickerAndAudio(
     const outputWebpPath = path.join(os.tmpdir(), `figzap_vid_out_${tempId}.webp`);
     const outputOggPath = path.join(os.tmpdir(), `figzap_vid_out_${tempId}.ogg`);
     const outputMp3Path = path.join(os.tmpdir(), `figzap_vid_out_${tempId}.mp3`);
+    const outputPcmPath = path.join(os.tmpdir(), `figzap_vid_wf_${tempId}.s16`);
 
     try {
       await fs.promises.writeFile(rawInputPath, inputBuffer);
@@ -669,10 +674,10 @@ export async function videoToStickerAndAudio(
         throw new Error('O arquivo enviado não contém vídeo válido para gerar figurinha.');
       }
 
-      // Only pre-normalize upfront for huge >35 MB or >4K inputs; normal 10-35 MB clips run directly in 1 pass via -t
+      // Only pre-normalize upfront for huge >50 MB or >4K inputs; normal clips run directly in 1 pass via -t
       if (
         !normalizedCreated &&
-        (inputBuffer.length > 35 * 1024 * 1024 || Math.max(probe.width, probe.height) > 2160)
+        (inputBuffer.length > 50 * 1024 * 1024 || Math.max(probe.width, probe.height) > 2160)
       ) {
         try {
           probe = await ensureNormalizedWorkingInput();
@@ -722,11 +727,12 @@ export async function videoToStickerAndAudio(
       let chosenWebpBuffer: Buffer | null = null;
       let oggBuffer: Buffer | null = null;
       let mp3Buffer: Buffer | null = null;
+      let precomputedWaveform: Uint8Array | undefined;
       let audioVerified = false;
       let detectedMaxDb: number | null = null;
       let audioExtractedInCombinedPass = false;
 
-      // Pass 1: Single FFmpeg invocation decoding the input once to emit WebP (+ OGG + optional MP3)
+      // Pass 1: Single FFmpeg invocation decoding the input once to emit WebP + OGG + tiny PCM waveform (+ optional MP3)
       const firstPass = passes[0];
       if (wantAudio) {
         try {
@@ -764,6 +770,20 @@ export async function videoToStickerAndAudio(
             '-f',
             'ogg',
             outputOggPath,
+            '-map',
+            '0:a:0',
+            '-vn',
+            '-sn',
+            '-dn',
+            '-t',
+            String(Math.min(effectiveDuration, 4)),
+            '-ac',
+            '1',
+            '-ar',
+            '500',
+            '-f',
+            's16le',
+            outputPcmPath,
           ];
           if (wantMp3) {
             combinedArgs.push(
@@ -791,10 +811,11 @@ export async function videoToStickerAndAudio(
               return null;
             }
           };
-          const [webpCand, oggCand, mp3Cand] = await Promise.all([
+          const [webpCand, oggCand, mp3Cand, pcmCand] = await Promise.all([
             readOptional(outputWebpPath),
             readOptional(outputOggPath),
             wantMp3 ? readOptional(outputMp3Path) : Promise.resolve(null),
+            readOptional(outputPcmPath),
           ]);
           if (webpCand && webpCand.length > 256) {
             chosenWebpBuffer = webpCand;
@@ -805,11 +826,15 @@ export async function videoToStickerAndAudio(
           if (mp3Cand) {
             mp3Buffer = mp3Cand;
           }
+          if (pcmCand) {
+            precomputedWaveform = computeWaveformFromS16le(pcmCand);
+          }
         } catch {
           throwIfAborted(signal);
           // Combined pass failed (e.g. unusual stream/VFR/filter); fall through to separate + recovery passes
           chosenWebpBuffer = null;
           audioExtractedInCombinedPass = false;
+          precomputedWaveform = undefined;
           await fs.promises.unlink(outputOggPath).catch(() => {});
         }
       }
@@ -1243,6 +1268,7 @@ export async function videoToStickerAndAudio(
         webpBuffer: webpWithExif,
         oggBuffer,
         mp3Buffer,
+        waveform: precomputedWaveform,
         durationSec: finalDuration,
         hasAudio: Boolean(oggBuffer),
         audioVerified,
@@ -1250,7 +1276,14 @@ export async function videoToStickerAndAudio(
         audioSizeKb: oggBuffer ? Math.max(1, Math.round(oggBuffer.length / 1024)) : 0,
       };
     } finally {
-      for (const file of [rawInputPath, normalizedPath, outputWebpPath, outputOggPath, outputMp3Path]) {
+      for (const file of [
+        rawInputPath,
+        normalizedPath,
+        outputWebpPath,
+        outputOggPath,
+        outputMp3Path,
+        outputPcmPath,
+      ]) {
         fs.promises.unlink(file).catch(() => {});
       }
     }
@@ -1327,42 +1360,78 @@ export async function extractAudioOnly(
   }, signal);
 }
 
-export async function computeOggWaveform(oggBuffer: Buffer): Promise<Uint8Array | undefined> {
-  const tempId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-  const inputPath = path.join(os.tmpdir(), `figzap_wf_${tempId}.ogg`);
-  try {
-    await fs.promises.writeFile(inputPath, oggBuffer);
-    const { stdout } = await execFileAsync(
-      'ffmpeg',
-      ['-nostdin', '-v', 'quiet', '-y', '-threads', '1', '-t', '4', '-i', inputPath, '-ac', '1', '-ar', '8000', '-f', 's16le', 'pipe:1'],
-      { encoding: 'buffer', maxBuffer: 2 * 1024 * 1024, timeout: 4_000 },
-    );
-    const totalSamples = Math.floor(stdout.length / 2);
-    if (totalSamples < 64) return undefined;
+function computeWaveformFromS16le(pcmBuffer: Buffer): Uint8Array | undefined {
+  const totalSamples = Math.floor(pcmBuffer.length / 2);
+  if (totalSamples < 64) return undefined;
 
-    const bars = 64;
-    const blockSize = Math.floor(totalSamples / bars);
-    const filtered: number[] = [];
-    for (let i = 0; i < bars; i++) {
-      const start = i * blockSize;
-      let sum = 0;
-      for (let j = 0; j < blockSize; j++) {
-        sum += Math.abs(stdout.readInt16LE((start + j) * 2));
-      }
-      filtered.push(sum / blockSize);
+  const bars = 64;
+  const blockSize = Math.floor(totalSamples / bars);
+  const filtered: number[] = [];
+  for (let i = 0; i < bars; i++) {
+    const start = i * blockSize;
+    let sum = 0;
+    for (let j = 0; j < blockSize; j++) {
+      sum += Math.abs(pcmBuffer.readInt16LE((start + j) * 2));
     }
-    const maxAmp = Math.max(...filtered);
-    if (!Number.isFinite(maxAmp) || maxAmp <= 0) return undefined;
-
-    const waveform = new Uint8Array(bars);
-    for (let i = 0; i < bars; i++) {
-      waveform[i] = Math.min(100, Math.max(0, Math.floor((filtered[i] / maxAmp) * 100)));
-    }
-    return waveform;
-  } catch {
-    return undefined;
-  } finally {
-    fs.promises.unlink(inputPath).catch(() => {});
+    filtered.push(sum / blockSize);
   }
+  const maxAmp = Math.max(...filtered);
+  if (!Number.isFinite(maxAmp) || maxAmp <= 0) return undefined;
+
+  const waveform = new Uint8Array(bars);
+  for (let i = 0; i < bars; i++) {
+    waveform[i] = Math.min(100, Math.max(0, Math.floor((filtered[i] / maxAmp) * 100)));
+  }
+  return waveform;
 }
 
+export async function computeOggWaveform(oggBuffer: Buffer): Promise<Uint8Array | undefined> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: Uint8Array | undefined) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
+    const proc = spawn(
+      'ffmpeg',
+      ['-nostdin', '-v', 'quiet', '-y', '-threads', '1', '-f', 'ogg', '-t', '4', '-i', 'pipe:0', '-ac', '1', '-ar', '500', '-f', 's16le', 'pipe:1'],
+      { stdio: ['pipe', 'pipe', 'ignore'] },
+    );
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const timer = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore kill errors
+      }
+      finish(undefined);
+    }, 4_000);
+    timer.unref?.();
+
+    proc.stdout.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes <= 512 * 1024) {
+        chunks.push(chunk);
+      }
+    });
+    proc.on('error', () => {
+      clearTimeout(timer);
+      finish(undefined);
+    });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0 || chunks.length === 0) {
+        finish(undefined);
+        return;
+      }
+      finish(computeWaveformFromS16le(Buffer.concat(chunks)));
+    });
+
+    proc.stdin.on('error', () => {});
+    proc.stdin.end(oggBuffer);
+  });
+}

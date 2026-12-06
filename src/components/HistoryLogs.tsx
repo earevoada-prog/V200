@@ -1,5 +1,5 @@
 import { AlertCircle, AlertTriangle, CheckCircle2, Clock, Loader2, Search, Trash2 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import type { BotStateSnapshot } from '../types/bot.ts';
 
 interface HistoryLogsProps {
@@ -9,7 +9,7 @@ interface HistoryLogsProps {
 
 type LogFilter = 'all' | 'whatsapp' | 'error' | 'diagnostics';
 
-export function HistoryLogs({
+export const HistoryLogs = memo(function HistoryLogs({
   botState,
   onClearLogs,
 }: HistoryLogsProps) {
@@ -428,4 +428,4 @@ export function HistoryLogs({
       )}
     </div>
   );
-}
+});

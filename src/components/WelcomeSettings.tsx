@@ -1,5 +1,5 @@
 import { CheckCircle2, Loader2, RotateCcw, Save, UserPlus } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import type { BotConfig } from '../types/bot.ts';
 
 interface WelcomeSettingsProps {
@@ -22,7 +22,7 @@ const VARIABLE_TOKENS = [
   { token: '{cmdSom}', label: 'Comando com áudio' },
 ];
 
-export function WelcomeSettings({ config, onSaveConfig }: WelcomeSettingsProps) {
+export const WelcomeSettings = memo(function WelcomeSettings({ config, onSaveConfig }: WelcomeSettingsProps) {
   const [welcomeEnabled, setWelcomeEnabled] = useState<boolean>(config.welcomeEnabled ?? true);
   const [welcomeMessage, setWelcomeMessage] = useState<string>(
     config.welcomeMessage || DEFAULT_WELCOME_TEMPLATE,
@@ -230,4 +230,4 @@ export function WelcomeSettings({ config, onSaveConfig }: WelcomeSettingsProps) 
       </form>
     </div>
   );
-}
+});

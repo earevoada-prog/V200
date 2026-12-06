@@ -821,7 +821,7 @@ async function downloadFromTwitter(
         candidate.url,
         candidate.userAgent || USER_AGENT,
         { Referer: 'https://x.com/' },
-        { timeoutMs: 11000, retries: idx === candidates.length - 1 ? 1 : 0, signal },
+        { timeoutMs: 8500, retries: idx === candidates.length - 1 ? 1 : 0, signal },
       );
       const info = guessMediaInfo(downloaded.contentType, candidate.url, candidate.hint);
       return {
@@ -924,7 +924,7 @@ async function resolveInstagramShareUrl(rawUrl: string, signal?: AbortSignal): P
           Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
           'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
         },
-        timeoutMs: 6000,
+        timeoutMs: 4000,
         retries: 0,
         signal,
       });
@@ -987,7 +987,7 @@ async function fetchInstagramFromMirror(
       'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
     },
     redirect: 'follow',
-    timeoutMs: 6500,
+    timeoutMs: 5500,
     retries: 0,
     signal,
   });
@@ -1280,10 +1280,27 @@ async function downloadFromInstagram(
     try {
       return await raceWithAbort(signal, (raceSignal) => {
         const tasks: Array<Promise<DownloadedSocialMedia>> = [];
+        const primaryPath = mirrorPaths[0];
         for (const mPath of mirrorPaths.slice(0, 2)) {
           tasks.push(tryMirrorHost('www.kkinstagram.com', mPath, BOT_USER_AGENT, raceSignal));
           tasks.push(tryMirrorHost('www.eeinstagram.com', mPath, BOT_USER_AGENT, raceSignal));
         }
+        tasks.push(
+          tryMirrorHost(
+            'www.kkinstagram.com',
+            primaryPath,
+            'Discordbot/2.0; +https://discordapp.com',
+            raceSignal,
+          ),
+        );
+        tasks.push(
+          tryMirrorHost(
+            'www.eeinstagram.com',
+            primaryPath,
+            'Discordbot/2.0; +https://discordapp.com',
+            raceSignal,
+          ),
+        );
         return tasks;
       });
     } catch {
@@ -1291,36 +1308,20 @@ async function downloadFromInstagram(
     }
   }
 
-  // Fallback with Discordbot UA on primary path if TelegramBot UA missed
-  if (mirrorPaths[0]) {
-    const primaryPath = mirrorPaths[0];
-    try {
-      return await raceWithAbort(signal, (raceSignal) => [
-        tryMirrorHost('www.kkinstagram.com', primaryPath, 'Discordbot/2.0; +https://discordapp.com', raceSignal),
-        tryMirrorHost('www.eeinstagram.com', primaryPath, 'Discordbot/2.0; +https://discordapp.com', raceSignal),
-      ]);
-    } catch {
-      throwIfAborted(signal);
-    }
-  }
-
-  // Method 3: instagram-url-direct package (guarded with a strict timeout)
-  try {
-    throwIfAborted(signal);
+  // Method 3 & 4: Race instagram-url-direct and /embed/ HTML parser concurrently
+  const runIgDirect = async (raceSignal: AbortSignal): Promise<DownloadedSocialMedia> => {
     let igTimer: NodeJS.Timeout | null = null;
     let onIgAbort: (() => void) | null = null;
     const res = await Promise.race([
       instagramGetUrl(cleanUrl),
       new Promise<never>((_resolve, reject) => {
         onIgAbort = () => reject(new Error('Operação cancelada por tempo limite.'));
-        if (signal) {
-          signal.addEventListener('abort', onIgAbort, { once: true });
-        }
-        igTimer = setTimeout(() => reject(new Error('instagram-url-direct timeout')), 10_000);
+        raceSignal.addEventListener('abort', onIgAbort, { once: true });
+        igTimer = setTimeout(() => reject(new Error('instagram-url-direct timeout')), 8_500);
       }),
     ]).finally(() => {
       if (igTimer) clearTimeout(igTimer);
-      if (signal && onIgAbort) signal.removeEventListener('abort', onIgAbort);
+      if (onIgAbort) raceSignal.removeEventListener('abort', onIgAbort);
     });
     const author = res.post_info?.owner_username ? `@${res.post_info.owner_username}` : undefined;
     const videoDetail = res.media_details?.find((m) => m.type === 'video' && m.url);
@@ -1329,25 +1330,28 @@ async function downloadFromInstagram(
     const mediaHint: 'video' | 'image' =
       !videoDetail?.url && res.media_details?.[0]?.type === 'image' ? 'image' : 'video';
 
-    if (mediaUrl) {
-      const done = await finalizeFromCandidate({ mediaUrl, mediaHint, author });
-      if (done) return done;
-    }
+    if (!mediaUrl) throw new Error('instagram-url-direct returned no media');
+    const done = await finalizeFromCandidate({ mediaUrl, mediaHint, author });
+    if (!done) throw new Error('instagram-url-direct failed to finalize media');
+    return done;
+  };
+
+  const runIgEmbed = async (raceSignal: AbortSignal): Promise<DownloadedSocialMedia> => {
+    if (!target) throw new Error('No Instagram shortcode target');
+    const embedRes = await fetchInstagramFromEmbed(target.shortcode, target.kind, raceSignal);
+    if (!embedRes?.mediaUrl) throw new Error('Instagram embed returned no media');
+    const done = await finalizeFromCandidate(embedRes);
+    if (!done) throw new Error('Instagram embed failed to finalize media');
+    return done;
+  };
+
+  try {
+    throwIfAborted(signal);
+    return await raceWithAbort(signal, (raceSignal) =>
+      target ? [runIgDirect(raceSignal), runIgEmbed(raceSignal)] : [runIgDirect(raceSignal)],
+    );
   } catch {
     throwIfAborted(signal);
-  }
-
-  // Method 4: Instagram /embed/ HTML parser fallback
-  if (target) {
-    try {
-      const embedRes = await fetchInstagramFromEmbed(target.shortcode, target.kind, signal);
-      if (embedRes?.mediaUrl) {
-        const done = await finalizeFromCandidate(embedRes);
-        if (done) return done;
-      }
-    } catch {
-      throwIfAborted(signal);
-    }
   }
 
   throw new Error(
@@ -1501,7 +1505,7 @@ async function resolveTikTokTarget(
             Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
             'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
           },
-          timeoutMs: 4500,
+          timeoutMs: 3500,
           retries: 0,
           signal,
         });
