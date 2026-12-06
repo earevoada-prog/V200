@@ -1,5 +1,6 @@
 import {
   Activity,
+  AlertCircle,
   AlertTriangle,
   Check,
   CheckCircle2,
@@ -37,7 +38,6 @@ interface ConnectionPanelProps {
   onSaveConfig: (next: Partial<BotConfig>) => Promise<void>;
   onToggleBotPower: () => Promise<void>;
   togglingBotPower: boolean;
-  onNavigateStudio: () => void;
   onNavigateWelcome: () => void;
 }
 
@@ -52,7 +52,6 @@ export function ConnectionPanel({
   onSaveConfig,
   onToggleBotPower,
   togglingBotPower,
-  onNavigateStudio,
   onNavigateWelcome,
 }: ConnectionPanelProps) {
   const [phoneInput, setPhoneInput] = useState('55');
@@ -64,7 +63,6 @@ export function ConnectionPanel({
   const [reconnectDoneMsg, setReconnectDoneMsg] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
-  const [copiedCmd, setCopiedCmd] = useState(false);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
 
   const [packName, setPackName] = useState(botState.config.packName);
@@ -131,8 +129,8 @@ export function ConnectionPanel({
     setLocalError(null);
     try {
       await onSaveConfig({
-        packName: packName.trim() || 'FigZap Studio',
-        authorName: authorName.trim() || 'Bot Figurinhas',
+        packName: packName.trim() || 'Criado por Neitan',
+        authorName: authorName.trim() || 'natansoarex',
       });
       setSavedMeta(true);
       setTimeout(() => setSavedMeta(false), 2500);
@@ -174,14 +172,6 @@ export function ConnectionPanel({
     if (copied) {
       setCopiedCode(true);
       setTimeout(() => setCopiedCode(false), 2000);
-    }
-  }
-
-  async function handleCopySampleCmd() {
-    const copied = await copyTextSafe(`${p}${botState.config.cmdStickerAudio}`);
-    if (copied) {
-      setCopiedCmd(true);
-      setTimeout(() => setCopiedCmd(false), 2000);
     }
   }
 
@@ -289,10 +279,10 @@ export function ConnectionPanel({
       <div className="flex flex-col gap-3 sm:gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-slate-900">
-            Conexão do WhatsApp do Bot
+            Conexão do WhatsApp
           </h1>
-          <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-            Conecte um número separado para transformar fotos (<span className="font-mono">{p}{botState.config.cmdStickerOnly}</span>), vídeos normais ou marcados no grupo (<span className="font-mono">{p}{botState.config.cmdStickerAudio}</span>) e links do TikTok, Instagram e Twitter/X em figurinhas.
+          <p className="mt-1 text-sm text-slate-600 max-w-xl">
+            Gerencie o aparelho conectado, backup da sessão e alertas em tempo real.
           </p>
         </div>
 
@@ -385,7 +375,7 @@ export function ConnectionPanel({
                 maxLength={40}
                 value={packName}
                 onChange={(e) => setPackName(e.target.value)}
-                placeholder="Ex: FigZap Studio"
+                placeholder="Ex: Criado por Neitan"
                 className="mt-1.5 w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-700 focus:outline-none"
               />
             </div>
@@ -399,7 +389,7 @@ export function ConnectionPanel({
                 maxLength={40}
                 value={authorName}
                 onChange={(e) => setAuthorName(e.target.value)}
-                placeholder="Ex: Seu Nome / Bot"
+                placeholder="Ex: natansoarex"
                 className="mt-1.5 w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-700 focus:outline-none"
               />
             </div>
@@ -504,12 +494,12 @@ export function ConnectionPanel({
             <HardDrive className="h-5 w-5 text-emerald-700 shrink-0 mt-0.5" />
             <div className="space-y-0.5">
               <h2 className="text-sm font-semibold text-slate-900">
-                Persistência Local do WhatsApp (Anti-Queda)
+                Backup da Sessão
               </h2>
               <p className="text-xs text-slate-600">
                 {savedSession
-                  ? `Sessão salva automaticamente no navegador (${savedSession.phone || 'Bot'}). Se você fechar a aba ou o site hibernar, o login é restaurado sem precisar ler QR Code de novo.`
-                  : 'Assim que você conectar o WhatsApp, as credenciais serão salvas automaticamente no servidor e no seu navegador para não deslogar.'}
+                  ? `Sessão salva no navegador (${savedSession.phone || 'Bot'}) para reconectar sem ler QR Code de novo.`
+                  : 'As credenciais serão salvas automaticamente assim que conectar.'}
               </p>
             </div>
           </div>
@@ -626,13 +616,6 @@ export function ConnectionPanel({
               </button>
               <button
                 type="button"
-                onClick={onNavigateStudio}
-                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Testar vídeo / link no Estúdio
-              </button>
-              <button
-                type="button"
                 onClick={() => handleDisconnect(false)}
                 disabled={disconnectBusy}
                 className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
@@ -652,48 +635,28 @@ export function ConnectionPanel({
             </div>
           </div>
 
-          <div className="mt-6 border-t border-slate-200 pt-6 grid gap-6 md:grid-cols-2">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900">Comandos principais no chat</h3>
-              <p className="mt-1 text-sm text-slate-600">
-                Use <span className="font-mono text-slate-900">{p}{botState.config.cmdStickerOnly}</span> em fotos/imagens (figurinha sem áudio) ou{' '}
-                <span className="font-mono text-slate-900">{p}{botState.config.cmdStickerAudio}</span> /{' '}
-                <span className="font-mono text-slate-900">!{botState.config.cmdStickerAudio}</span> em vídeos, vídeos marcados no grupo ou links do TikTok, Instagram e X:
-              </p>
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <code className="rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-sm font-semibold text-slate-900">
-                  {p}{botState.config.cmdStickerAudio}
-                </code>
-                <code className="rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-sm font-semibold text-slate-900">
-                  {p}{botState.config.cmdStickerOnly}
-                </code>
-                <button
-                  type="button"
-                  onClick={handleCopySampleCmd}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-                >
-                  {copiedCmd ? <Check className="h-3.5 w-3.5 text-emerald-700" /> : <Copy className="h-3.5 w-3.5" />}
-                  {copiedCmd ? 'Copiado' : 'Copiar comando'}
-                </button>
-              </div>
-            </div>
-
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900">Metadados, fila e boas-vindas</h3>
-              <p className="mt-1 text-sm text-slate-600 leading-relaxed">
-                Figurinhas assinadas com o pacote{' '}
-                <strong className="text-slate-900">{botState.config.packName}</strong> e autor{' '}
-                <strong className="text-slate-900">{botState.config.authorName}</strong>. Boas-vindas em grupos:{' '}
-                <strong className="text-slate-900">
-                  {botState.config.welcomeEnabled ? 'Ativas' : 'Desativadas'}
-                </strong>
-                . Fila de atendimento:{' '}
-                <strong className="font-mono text-slate-900 tabular-nums">
-                  {botState.queue?.totalCount ?? 0}/{botState.queue?.maxSize ?? 30}
-                </strong>{' '}
-                (até 6 em paralelo · máx. 6 por pessoa).
-              </p>
-            </div>
+          <div className="mt-5 border-t border-slate-200 pt-4 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-slate-600">
+            <span>
+              Pacote: <strong className="text-slate-900">{botState.config.packName}</strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Autor: <strong className="text-slate-900">{botState.config.authorName}</strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Boas-vindas:{' '}
+              <strong className="text-slate-900">
+                {botState.config.welcomeEnabled ? 'Ativas' : 'Desativadas'}
+              </strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Fila:{' '}
+              <strong className="font-mono text-slate-900 tabular-nums">
+                {botState.queue?.totalCount ?? 0}/{botState.queue?.maxSize ?? 20}
+              </strong>
+            </span>
           </div>
         </section>
       ) : (
@@ -909,14 +872,14 @@ export function ConnectionPanel({
             Nenhum alerta ou erro de conexão registrado desde que o servidor iniciou.
           </div>
         ) : (
-          <div className="max-h-56 overflow-y-auto divide-y divide-slate-200 rounded-lg border border-slate-200">
+          <div className="divide-y divide-slate-200 rounded-lg border border-slate-200 max-h-56 overflow-y-auto">
             {diagnostics.slice(0, 12).map((item) => {
-              const toneClass =
+              const rowBg =
                 item.level === 'error'
-                  ? 'border-l-4 border-l-red-600 bg-red-50/40'
+                  ? 'bg-red-50/40'
                   : item.level === 'warn'
-                    ? 'border-l-4 border-l-amber-500 bg-amber-50/35'
-                    : 'border-l-4 border-l-slate-300 bg-white';
+                    ? 'bg-amber-50/35'
+                    : 'bg-white';
               const levelLabel =
                 item.level === 'error'
                   ? 'ERRO'
@@ -931,9 +894,16 @@ export function ConnectionPanel({
                     : 'text-slate-600';
 
               return (
-                <div key={item.id} className={`px-3.5 py-2.5 text-xs space-y-0.5 ${toneClass}`}>
+                <div key={item.id} className={`px-3.5 py-2.5 text-xs space-y-0.5 ${rowBg}`}>
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
+                      {item.level === 'error' ? (
+                        <AlertCircle className="h-3.5 w-3.5 text-red-700 shrink-0" />
+                      ) : item.level === 'warn' ? (
+                        <AlertTriangle className="h-3.5 w-3.5 text-amber-700 shrink-0" />
+                      ) : (
+                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700 shrink-0" />
+                      )}
                       <span className={`font-mono text-[10px] font-bold shrink-0 ${levelTextTone}`}>
                         {levelLabel}
                       </span>
@@ -946,7 +916,7 @@ export function ConnectionPanel({
                     </span>
                   </div>
                   {item.detail && (
-                    <p className="font-mono text-[11px] text-slate-600 break-all pl-12 sm:pl-14">
+                    <p className="font-mono text-[11px] text-slate-600 break-all pl-6">
                       {item.detail}
                     </p>
                   )}
@@ -955,42 +925,6 @@ export function ConnectionPanel({
             })}
           </div>
         )}
-      </section>
-
-      {/* 3-Platform Capabilities */}
-      <section className="border-t border-slate-200 pt-8">
-        <h2 className="text-base font-semibold text-slate-900">
-          Comandos e plataformas atendidas pelo bot
-        </h2>
-        <div className="mt-4 grid gap-6 md:grid-cols-3">
-          <div className="space-y-1.5">
-            <p className="text-xs font-mono text-slate-500">01. Fotos, GIFs e Vídeos no Grupo</p>
-            <h3 className="text-sm font-semibold text-slate-900">
-              !fig para foto/GIF · !som para vídeo marcado
-            </h3>
-            <p className="text-sm text-slate-600 leading-relaxed">
-              Envie uma imagem ou GIF com <span className="font-mono">!{botState.config.cmdStickerOnly}</span> para figurinha normal, ou marque qualquer vídeo no grupo respondendo com <span className="font-mono">!{botState.config.cmdStickerAudio}</span> / <span className="font-mono">{p}{botState.config.cmdStickerAudio}</span> para gerar figurinha com áudio.
-            </p>
-          </div>
-          <div className="space-y-1.5">
-            <p className="text-xs font-mono text-slate-500">02. TikTok e Instagram</p>
-            <h3 className="text-sm font-semibold text-slate-900">
-              Links diretos com !som ou /som
-            </h3>
-            <p className="text-sm text-slate-600 leading-relaxed">
-              Cole o link do TikTok ou Reel/Post do Instagram na frente de <span className="font-mono">!{botState.config.cmdStickerAudio}</span> (ou direto no chat) para baixar o vídeo e transformar em figurinha animada com áudio.
-            </p>
-          </div>
-          <div className="space-y-1.5">
-            <p className="text-xs font-mono text-slate-500">03. Twitter / X</p>
-            <h3 className="text-sm font-semibold text-slate-900">
-              Vídeos e posts do X sem marca d&apos;água
-            </h3>
-            <p className="text-sm text-slate-600 leading-relaxed">
-              Envie qualquer link de <span className="font-mono">x.com</span> ou <span className="font-mono">twitter.com</span> com <span className="font-mono">!{botState.config.cmdStickerAudio}</span> ou <span className="font-mono">/{botState.config.cmdStickerAudio}</span> (ou direto no chat) para baixar o vídeo e converter em figurinha com áudio.
-            </p>
-          </div>
-        </div>
       </section>
     </div>
   );

@@ -5,21 +5,23 @@ import type { BotStateSnapshot } from '../types/bot.ts';
 interface HistoryLogsProps {
   botState: BotStateSnapshot;
   onClearLogs: () => Promise<void>;
-  onNavigateStudio: () => void;
 }
 
-type LogFilter = 'all' | 'whatsapp' | 'studio' | 'error' | 'diagnostics';
+type LogFilter = 'all' | 'whatsapp' | 'error' | 'diagnostics';
 
 export function HistoryLogs({
   botState,
   onClearLogs,
-  onNavigateStudio,
 }: HistoryLogsProps) {
   const [filter, setFilter] = useState<LogFilter>('all');
   const [query, setQuery] = useState('');
   const [clearing, setClearing] = useState(false);
 
   const diagnostics = botState.diagnostics ?? [];
+  const activeNowCount = botState.queue?.activeCount ?? 0;
+  const waitingNowCount = botState.queue?.waitingCount ?? 0;
+  const totalQueueCount = botState.queue?.totalCount ?? 0;
+  const maxQueueSize = botState.queue?.maxSize ?? 30;
 
   const filteredDiagnostics = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -35,7 +37,6 @@ export function HistoryLogs({
     const q = query.trim().toLowerCase();
     return botState.logs.filter((item) => {
       if (filter === 'whatsapp' && item.source !== 'whatsapp') return false;
-      if (filter === 'studio' && item.source !== 'studio') return false;
       if (filter === 'error' && item.status !== 'error') return false;
       if (q) {
         const hay = `${item.sender} ${item.command} ${item.errorMessage || ''}`.toLowerCase();
@@ -85,6 +86,64 @@ export function HistoryLogs({
         )}
       </div>
 
+      {/* Live Metrics Strip (2x2 on mobile, 4 cols on desktop) */}
+      <section
+        aria-label="Resumo em tempo real"
+        className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 sm:gap-4"
+      >
+        <div className="rounded-xl border border-slate-200 bg-white px-3.5 py-3 sm:p-4">
+          <p className="text-xs font-medium text-slate-500">Com som</p>
+          <p className="mt-1 font-mono text-2xl font-semibold text-emerald-700 tabular-nums">
+            {botState.stats.totalWithAudio}
+          </p>
+          <p className="mt-0.5 text-[11px] text-slate-500 truncate">
+            Figurinhas c/ áudio
+          </p>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white px-3.5 py-3 sm:p-4">
+          <p className="text-xs font-medium text-slate-500">Sem som</p>
+          <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 tabular-nums">
+            {botState.stats.totalWithoutAudio}
+          </p>
+          <p className="mt-0.5 text-[11px] text-slate-500 truncate">
+            Fotos e GIFs
+          </p>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white px-3.5 py-3 sm:p-4">
+          <p className="text-xs font-medium text-slate-500">Com erro</p>
+          <p
+            className={`mt-1 font-mono text-2xl font-semibold tabular-nums ${
+              botState.stats.totalErrors > 0 ? 'text-red-700' : 'text-slate-900'
+            }`}
+          >
+            {botState.stats.totalErrors}
+          </p>
+          <p className="mt-0.5 text-[11px] text-slate-500 truncate">
+            Falhas registradas
+          </p>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white px-3.5 py-3 sm:p-4">
+          <p className="text-xs font-medium text-slate-500">Fazendo agora</p>
+          <p
+            className={`mt-1 font-mono text-2xl font-semibold tabular-nums ${
+              activeNowCount > 0 ? 'text-emerald-700' : 'text-slate-900'
+            }`}
+          >
+            {activeNowCount}
+          </p>
+          <p className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums truncate">
+            {waitingNowCount > 0
+              ? `${waitingNowCount} na fila · ${totalQueueCount}/${maxQueueSize}`
+              : activeNowCount > 0
+                ? `Em andamento · ${activeNowCount}/${maxQueueSize}`
+                : `Fila livre · 0/${maxQueueSize}`}
+          </p>
+        </div>
+      </section>
+
       {/* Live Queue Status */}
       {botState.queue && botState.queue.totalCount > 0 && (
         <section className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4 sm:p-5 space-y-3">
@@ -125,12 +184,11 @@ export function HistoryLogs({
 
       {/* Filter bar */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="grid grid-cols-5 sm:flex items-center gap-1 rounded-lg bg-slate-100 p-1 w-full sm:w-fit">
+        <div className="grid grid-cols-4 sm:flex items-center gap-1 rounded-lg bg-slate-100 p-1 w-full sm:w-fit">
           {(
             [
               { id: 'all', label: 'Todas' },
               { id: 'whatsapp', label: 'WhatsApp' },
-              { id: 'studio', label: 'Estúdio' },
               { id: 'error', label: 'Com erro' },
               {
                 id: 'diagnostics',
@@ -223,18 +281,9 @@ export function HistoryLogs({
           </p>
           <p className="mt-1 text-sm text-slate-500 max-w-md mx-auto">
             {botState.logs.length === 0
-              ? 'Quando alguém enviar um vídeo no WhatsApp do bot ou quando você testar no Estúdio, os detalhes aparecerão aqui.'
+              ? 'Quando alguém enviar um vídeo ou foto no WhatsApp do bot, os detalhes aparecerão aqui.'
               : 'Tente limpar a busca ou selecionar outro filtro de origem.'}
           </p>
-          {botState.logs.length === 0 && (
-            <button
-              type="button"
-              onClick={onNavigateStudio}
-              className="mt-5 inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-800 transition-colors cursor-pointer"
-            >
-              Testar um vídeo no Estúdio
-            </button>
-          )}
         </div>
       ) : (
         <>

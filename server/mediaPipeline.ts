@@ -110,8 +110,8 @@ export interface VideoPipelineResult {
 function createWhatsAppExif(options: StickerMetadataOptions): Buffer {
   const json = {
     'sticker-pack-id': crypto.randomUUID(),
-    'sticker-pack-name': options.packName || 'FigZap Studio',
-    'sticker-pack-publisher': options.authorName || 'Bot Figurinhas',
+    'sticker-pack-name': options.packName || 'Criado por Neitan',
+    'sticker-pack-publisher': options.authorName || 'natansoarex',
     emojis: options.emojis && options.emojis.length > 0 ? options.emojis : ['🔊', '🎬'],
   };
 

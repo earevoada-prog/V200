@@ -1,10 +1,8 @@
 import {
   Activity,
-  Film,
   Moon,
   Power,
   QrCode,
-  Settings2,
   UserPlus,
   Wifi,
   WifiOff,
@@ -13,20 +11,14 @@ import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { ConnectionPanel } from './components/ConnectionPanel.tsx';
 import type { BotConfig, BotStateSnapshot, BotStats, ConversionLogItem } from './types/bot.ts';
 
-const CommandsSettings = lazy(() =>
-  import('./components/CommandsSettings.tsx').then((m) => ({ default: m.CommandsSettings })),
-);
 const HistoryLogs = lazy(() =>
   import('./components/HistoryLogs.tsx').then((m) => ({ default: m.HistoryLogs })),
-);
-const StickerStudio = lazy(() =>
-  import('./components/StickerStudio.tsx').then((m) => ({ default: m.StickerStudio })),
 );
 const WelcomeSettings = lazy(() =>
   import('./components/WelcomeSettings.tsx').then((m) => ({ default: m.WelcomeSettings })),
 );
 
-type ActiveSection = 'connection' | 'studio' | 'welcome' | 'commands' | 'history';
+type ActiveSection = 'connection' | 'welcome' | 'history';
 
 const INITIAL_SNAPSHOT: BotStateSnapshot = {
   status: 'disconnected',
@@ -42,8 +34,8 @@ const INITIAL_SNAPSHOT: BotStateSnapshot = {
     cmdStickerOnly: 'fig',
     cmdAudioOnly: 'audio',
     cmdHelp: 'menu',
-    packName: 'FigZap Studio',
-    authorName: 'Bot Figurinhas',
+    packName: 'Criado por Neitan',
+    authorName: 'natansoarex',
     maxDurationSec: 10,
     cropSquare: true,
     alwaysSendAudioWithVideoSticker: true,
@@ -97,25 +89,11 @@ const NAV_ITEMS: Array<{
     icon: QrCode,
   },
   {
-    id: 'studio',
-    label: 'Estúdio de Figurinha',
-    mobileLabel: 'Estúdio',
-    breadcrumb: 'Estúdio de Figurinha',
-    icon: Film,
-  },
-  {
     id: 'welcome',
     label: 'Boas-vindas',
     mobileLabel: 'Boas-vindas',
     breadcrumb: 'Boas-vindas',
     icon: UserPlus,
-  },
-  {
-    id: 'commands',
-    label: 'Comandos e Regras',
-    mobileLabel: 'Regras',
-    breadcrumb: 'Comandos e Regras',
-    icon: Settings2,
   },
   {
     id: 'history',
@@ -261,9 +239,18 @@ function buildInitialSnapshot(): BotStateSnapshot {
   const cachedMetrics = readLocalMetricsBackup();
   const cachedSession = readLocalStorageBackup();
   const cachedConfig = cachedMetrics?.config || cachedSession?.config;
+  const mergedConfig = cachedConfig
+    ? { ...INITIAL_SNAPSHOT.config, ...cachedConfig }
+    : INITIAL_SNAPSHOT.config;
+  if (mergedConfig.packName === 'FigZap Studio') {
+    mergedConfig.packName = 'Criado por Neitan';
+  }
+  if (mergedConfig.authorName === 'Bot Figurinhas') {
+    mergedConfig.authorName = 'natansoarex';
+  }
   return {
     ...INITIAL_SNAPSHOT,
-    config: cachedConfig ? { ...INITIAL_SNAPSHOT.config, ...cachedConfig } : INITIAL_SNAPSHOT.config,
+    config: mergedConfig,
     stats: cachedMetrics?.stats ? { ...INITIAL_SNAPSHOT.stats, ...cachedMetrics.stats } : INITIAL_SNAPSHOT.stats,
     logs: Array.isArray(cachedMetrics?.logs) ? cachedMetrics.logs : INITIAL_SNAPSHOT.logs,
   };
@@ -997,10 +984,6 @@ export default function App() {
 
   const currentNav = NAV_ITEMS.find((item) => item.id === activeSection) || NAV_ITEMS[0];
   const statusInfo = getStatusInfo(botState);
-  const activeNowCount = botState.queue?.activeCount ?? 0;
-  const waitingNowCount = botState.queue?.waitingCount ?? 0;
-  const totalQueueCount = botState.queue?.totalCount ?? 0;
-  const maxQueueSize = botState.queue?.maxSize ?? 30;
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col lg:flex-row">
@@ -1008,7 +991,7 @@ export default function App() {
       <aside className="hidden lg:flex lg:w-64 lg:shrink-0 lg:flex-col lg:border-r lg:border-slate-200 lg:bg-white">
         <div className="flex h-16 items-center border-b border-slate-200 px-6">
           <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
-            FigZap Studio
+            Neitan Studio
           </span>
         </div>
 
@@ -1085,7 +1068,7 @@ export default function App() {
         <header className="flex h-14 lg:h-16 items-center justify-between gap-2 sm:gap-8 border-b border-slate-200 bg-white px-3 sm:px-8">
           <div className="flex items-center gap-2 min-w-0">
             <span className="font-display text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 lg:hidden">
-              FigZap Studio
+              Neitan Studio
             </span>
             <div className="hidden lg:flex items-center gap-2 text-sm truncate">
               <span className="text-slate-400">Painel do Bot</span>
@@ -1138,87 +1121,11 @@ export default function App() {
                 <span>{botState.config.botPaused ? 'Ligar bot' : 'Desligar'}</span>
               </button>
             )}
-
-            {activeSection === 'studio' ? (
-              <button
-                type="button"
-                onClick={() => setActiveSection('connection')}
-                className="hidden sm:inline-flex rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Conexão WhatsApp
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setActiveSection('studio')}
-                className="hidden sm:inline-flex rounded-lg bg-emerald-700 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Testar no Estúdio
-              </button>
-            )}
           </div>
         </header>
 
         <main className="flex-1 px-3.5 py-4 pb-24 sm:px-8 sm:py-8 lg:pb-8">
           <div className="mx-auto max-w-6xl space-y-6">
-            {/* Live Metrics Strip (2x2 on mobile, 4 cols on desktop) */}
-            <section
-              aria-label="Resumo em tempo real"
-              className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 sm:gap-4"
-            >
-              <div className="rounded-xl border border-slate-200 bg-white px-3.5 py-3 sm:p-4">
-                <p className="text-xs font-medium text-slate-500">Com som</p>
-                <p className="mt-1 font-mono text-2xl font-semibold text-emerald-700 tabular-nums">
-                  {botState.stats.totalWithAudio}
-                </p>
-                <p className="mt-0.5 text-[11px] text-slate-500 truncate">
-                  Figurinhas c/ áudio
-                </p>
-              </div>
-
-              <div className="rounded-xl border border-slate-200 bg-white px-3.5 py-3 sm:p-4">
-                <p className="text-xs font-medium text-slate-500">Sem som</p>
-                <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 tabular-nums">
-                  {botState.stats.totalWithoutAudio}
-                </p>
-                <p className="mt-0.5 text-[11px] text-slate-500 truncate">
-                  Fotos e GIFs
-                </p>
-              </div>
-
-              <div className="rounded-xl border border-slate-200 bg-white px-3.5 py-3 sm:p-4">
-                <p className="text-xs font-medium text-slate-500">Com erro</p>
-                <p
-                  className={`mt-1 font-mono text-2xl font-semibold tabular-nums ${
-                    botState.stats.totalErrors > 0 ? 'text-red-700' : 'text-slate-900'
-                  }`}
-                >
-                  {botState.stats.totalErrors}
-                </p>
-                <p className="mt-0.5 text-[11px] text-slate-500 truncate">
-                  Falhas registradas
-                </p>
-              </div>
-
-              <div className="rounded-xl border border-slate-200 bg-white px-3.5 py-3 sm:p-4">
-                <p className="text-xs font-medium text-slate-500">Fazendo agora</p>
-                <p
-                  className={`mt-1 font-mono text-2xl font-semibold tabular-nums ${
-                    activeNowCount > 0 ? 'text-emerald-700' : 'text-slate-900'
-                  }`}
-                >
-                  {activeNowCount}
-                </p>
-                <p className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums truncate">
-                  {waitingNowCount > 0
-                    ? `${waitingNowCount} na fila · ${totalQueueCount}/${maxQueueSize}`
-                    : activeNowCount > 0
-                      ? `Em andamento · ${activeNowCount}/${maxQueueSize}`
-                      : `Fila livre · 0/${maxQueueSize}`}
-                </p>
-              </div>
-            </section>
-
             {activeSection === 'connection' && (
               <ConnectionPanel
                 botState={botState}
@@ -1231,7 +1138,6 @@ export default function App() {
                 onSaveConfig={handleSaveConfig}
                 onToggleBotPower={handleToggleBotPower}
                 togglingBotPower={togglingBotPower}
-                onNavigateStudio={() => setActiveSection('studio')}
                 onNavigateWelcome={() => setActiveSection('welcome')}
               />
             )}
@@ -1243,19 +1149,8 @@ export default function App() {
                 </div>
               }
             >
-              {activeSection === 'studio' && (
-                <StickerStudio botState={botState} onSaveConfig={handleSaveConfig} />
-              )}
-
               {activeSection === 'welcome' && (
                 <WelcomeSettings
-                  config={botState.config}
-                  onSaveConfig={handleSaveConfig}
-                />
-              )}
-
-              {activeSection === 'commands' && (
-                <CommandsSettings
                   config={botState.config}
                   onSaveConfig={handleSaveConfig}
                 />
@@ -1265,7 +1160,6 @@ export default function App() {
                 <HistoryLogs
                   botState={botState}
                   onClearLogs={handleClearLogs}
-                  onNavigateStudio={() => setActiveSection('studio')}
                 />
               )}
             </Suspense>
@@ -1276,7 +1170,7 @@ export default function App() {
       {/* Fixed Mobile Bottom Navigation Bar (Thumb Zone) */}
       <nav
         aria-label="Navegação mobile"
-        className="fixed bottom-0 left-0 right-0 z-40 grid grid-cols-5 border-t border-slate-200 bg-white/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)] lg:hidden"
+        className="fixed bottom-0 left-0 right-0 z-40 grid grid-cols-3 border-t border-slate-200 bg-white/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)] lg:hidden"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;

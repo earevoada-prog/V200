@@ -209,7 +209,7 @@ export function WelcomeSettings({ config, onSaveConfig }: WelcomeSettingsProps) 
               <div className="rounded-lg border border-slate-200 bg-white p-4 shadow-2xs space-y-2">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-semibold text-emerald-700">
-                    {config.packName || 'Bot Figurinhas'}
+                    {config.packName || 'Criado por Neitan'}
                   </span>
                   <span className="font-mono text-[11px] text-slate-400">Agora</span>
                 </div>

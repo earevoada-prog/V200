@@ -21,8 +21,8 @@ export const DEFAULT_BOT_CONFIG: BotConfig = {
   cmdStickerOnly: 'fig',
   cmdAudioOnly: 'audio',
   cmdHelp: 'menu',
-  packName: 'FigZap Studio',
-  authorName: 'Bot Figurinhas',
+  packName: 'Criado por Neitan',
+  authorName: 'natansoarex',
   maxDurationSec: 10,
   cropSquare: true,
   alwaysSendAudioWithVideoSticker: true,
@@ -102,6 +102,12 @@ class ConfigStore {
           loadedCfg.prefix = '/';
           loadedCfg.cmdStickerAudio = 'som';
           loadedCfg.cmdStickerOnly = 'fig';
+        }
+        if (loadedCfg.packName === 'FigZap Studio') {
+          loadedCfg.packName = 'Criado por Neitan';
+        }
+        if (loadedCfg.authorName === 'Bot Figurinhas') {
+          loadedCfg.authorName = 'natansoarex';
         }
         const logs = Array.isArray(parsed.logs) ? parsed.logs.slice(0, MAX_RETAINED_LOGS) : [];
         const derived = this.deriveCountersFromLogs(logs);
@@ -212,9 +218,9 @@ class ConfigStore {
       cmdAudioOnly:
         (partial.cmdAudioOnly ?? this.data.config.cmdAudioOnly).trim().toLowerCase() || 'audio',
       cmdHelp: (partial.cmdHelp ?? this.data.config.cmdHelp).trim().toLowerCase() || 'menu',
-      packName: (partial.packName ?? this.data.config.packName).trim().slice(0, 40) || 'FigZap Studio',
+      packName: (partial.packName ?? this.data.config.packName).trim().slice(0, 40) || 'Criado por Neitan',
       authorName:
-        (partial.authorName ?? this.data.config.authorName).trim().slice(0, 40) || 'Bot Figurinhas',
+        (partial.authorName ?? this.data.config.authorName).trim().slice(0, 40) || 'natansoarex',
       maxDurationSec: nextMax,
       autoDownloadSocialLinks: false,
       welcomeMessage:
