@@ -753,7 +753,7 @@ export default function App() {
       if (
         !force &&
         lastSyncedPhoneRef.current === phoneKey &&
-        now - lastSessionBackupFetchRef.current < 3 * 60 * 1000
+        now - lastSessionBackupFetchRef.current < 90 * 1000
       ) {
         return;
       }
@@ -786,7 +786,7 @@ export default function App() {
     const handlePageHide = () => syncBackup(true);
 
     syncBackup(false);
-    const refreshTimer = setInterval(() => syncBackup(true), 10 * 60 * 1000);
+    const refreshTimer = setInterval(() => syncBackup(true), 3 * 60 * 1000);
     document.addEventListener('visibilitychange', handleVisibilityOrHide);
     window.addEventListener('pagehide', handlePageHide);
 

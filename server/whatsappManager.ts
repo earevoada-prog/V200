@@ -104,21 +104,11 @@ function installLibsignalConsoleFilter(): void {
   console.error = (...args: unknown[]) => {
     const first = typeof args[0] === 'string' ? args[0] : '';
     if (first.startsWith('Failed to decrypt message with any known session')) {
-      onLibsignalDiagnostic?.(
-        'warn',
-        'Sessão Signal dessincronizada — aguardando reenvio automático da chave.',
-        first,
-      );
       origWarn('[FigZap Signal] Mensagem sem sessão Signal válida; reenvio automático solicitado.');
       return;
     }
     if (first.startsWith('Session error:')) {
       const summary = first.split('\n')[0].trim().slice(0, 180);
-      onLibsignalDiagnostic?.(
-        'warn',
-        'Erro de chave Signal ao descriptografar mensagem.',
-        summary,
-      );
       origWarn(`[FigZap Signal] ${summary}`);
       return;
     }
@@ -442,11 +432,163 @@ function extractTextFromMessage(content: proto.IMessage | null): string {
   ).trim();
 }
 
-function formatPhoneFromJid(jid?: string | null): string | null {
+export function formatPhoneFromJid(jid?: string | null): string | null {
   if (!jid) return null;
-  const normalized = jidNormalizedUser(jid);
+  const normalized = normalizeJidSafe(jid);
+  if (
+    !normalized ||
+    normalized.endsWith('@g.us') ||
+    normalized.endsWith('@broadcast') ||
+    normalized.endsWith('@newsletter') ||
+    normalized.endsWith('@lid') ||
+    normalized === 'status@broadcast'
+  ) {
+    return null;
+  }
   const digits = normalized.split('@')[0].split(':')[0];
   return digits ? `+${digits}` : null;
+}
+
+export function formatDiagnosticSourceLabel(
+  chatJid?: string | null,
+  participantJid?: string | null,
+  groupSubject?: string | null,
+): string {
+  const cleanChat = normalizeJidSafe(chatJid);
+  const memberPhone = formatPhoneFromJid(participantJid);
+  if (cleanChat.endsWith('@g.us')) {
+    const cleanSubject = groupSubject?.trim();
+    if (cleanSubject && memberPhone) {
+      return `grupo "${cleanSubject}" (${memberPhone})`;
+    }
+    if (cleanSubject) {
+      return `grupo "${cleanSubject}"`;
+    }
+    if (memberPhone) {
+      return `um grupo (${memberPhone})`;
+    }
+    const groupId = cleanChat.split('@')[0];
+    return groupId ? `grupo (${groupId})` : 'um grupo';
+  }
+
+  return (
+    formatPhoneFromJid(cleanChat) ||
+    memberPhone ||
+    (cleanChat.endsWith('@lid') ? `contato (${cleanChat.split('@')[0]})` : cleanChat || 'desconhecido')
+  );
+}
+
+function extractBaileysLogErrorMessage(field: unknown): string {
+  if (typeof field === 'string') return field;
+  if (field && typeof field === 'object') {
+    const obj = field as { message?: unknown; output?: { payload?: { message?: unknown } } };
+    if (typeof obj.message === 'string') return obj.message;
+    if (typeof obj.output?.payload?.message === 'string') return obj.output.payload.message;
+  }
+  return '';
+}
+
+export function classifyBaileysLogDiagnostic(
+  levelNum: number,
+  parsed: Record<string, unknown>,
+): {
+  level: BotDiagnosticEvent['level'];
+  category: BotDiagnosticEvent['category'];
+  message: string;
+  detail: string;
+} | null {
+  if (levelNum < 40) return null;
+  const msg = typeof parsed.msg === 'string' ? parsed.msg : '';
+  const errStr =
+    extractBaileysLogErrorMessage(parsed.err) ||
+    extractBaileysLogErrorMessage(parsed.error) ||
+    extractBaileysLogErrorMessage(parsed.e);
+  const combined = `${msg} ${errStr}`.trim();
+  if (!combined) return null;
+  const lower = combined.toLowerCase();
+
+  if (lower.includes('connection already closed') || lower.includes('react timeout')) {
+    return null;
+  }
+
+  const isSignalDecryptError =
+    lower.includes('bad mac') ||
+    lower.includes('no session') ||
+    lower.includes('no matching sessions') ||
+    lower.includes('session error') ||
+    lower.includes('decrypt') ||
+    lower.includes('ciphertext') ||
+    lower.includes('old counter') ||
+    lower.includes('over 2000 messages') ||
+    lower.includes('invalidmessage');
+
+  // Libsignal transactions always log "transaction failed, rolling back" right before
+  // decode-wa-message handles the CIPHERTEXT retry receipt; avoid emitting a bogus connection error.
+  if (lower.includes('transaction failed') && isSignalDecryptError) {
+    return null;
+  }
+
+  // decode-wa-message emits CIPHERTEXT to messages.upsert right after logging "failed to decrypt message";
+  // suppressing this duplicate raw log avoids 2-3 stacked alerts for a single automatic retry.
+  if (lower.includes('failed to decrypt message')) {
+    return null;
+  }
+
+  if (lower.includes('failed to process sender key distribution message')) {
+    return {
+      level: 'warn',
+      category: 'decrypt',
+      message: 'Falha ao atualizar chave de criptografia de grupo.',
+      detail: combined,
+    };
+  }
+
+  if (isSignalDecryptError) {
+    return {
+      level: 'warn',
+      category: 'decrypt',
+      message: 'Oscilação temporária de criptografia ao ler mensagem do WhatsApp.',
+      detail: combined,
+    };
+  }
+
+  if (lower.includes('buffer timeout reached')) {
+    return {
+      level: 'info',
+      category: 'connection',
+      message: 'Sincronização inicial concluída após reconectar.',
+      detail: 'Fila de eventos do WhatsApp liberada normalmente',
+    };
+  }
+
+  if (
+    lower.includes('timed out waiting for message') ||
+    lower.includes('buffer timeout') ||
+    lower.includes('stream errored') ||
+    lower.includes('connection was lost') ||
+    lower.includes('transaction failed') ||
+    lower.includes('pre-key') ||
+    /\blid\b/.test(lower) ||
+    lower.includes('danger:')
+  ) {
+    return {
+      level: levelNum >= 50 ? 'error' : 'warn',
+      category: 'connection',
+      message: 'Alerta interno na conexão com o WhatsApp.',
+      detail: combined,
+    };
+  }
+
+  if (levelNum >= 50) {
+    return {
+      level: 'error',
+      category: 'whatsapp',
+      message: 'Erro interno registrado pelo cliente WhatsApp.',
+      detail: combined,
+    };
+  }
+
+  return null;
 }
 
 function normalizeJidSafe(jid?: string | null): string {
@@ -845,81 +987,14 @@ class WhatsAppBotManager extends EventEmitter {
   }
 
   private handleBaileysLog(levelNum: number, parsed: Record<string, unknown>): void {
-    if (levelNum < 40) return;
-    const msg = typeof parsed.msg === 'string' ? parsed.msg : '';
-    const errField = parsed.err as { message?: string } | string | undefined;
-    const errStr =
-      typeof errField === 'string'
-        ? errField
-        : errField && typeof errField === 'object' && typeof errField.message === 'string'
-          ? errField.message
-          : typeof parsed.error === 'string'
-            ? parsed.error
-            : '';
-    const combined = `${msg} ${errStr}`.trim();
-    if (!combined) return;
-    const lower = combined.toLowerCase();
-
-    if (
-      lower.includes('connection already closed') ||
-      lower.includes('react timeout')
-    ) {
-      return;
-    }
-
-    if (
-      lower.includes('bad mac') ||
-      lower.includes('no session') ||
-      lower.includes('session error') ||
-      lower.includes('decrypt') ||
-      lower.includes('ciphertext')
-    ) {
-      this.recordDiagnostic(
-        levelNum >= 50 ? 'error' : 'warn',
-        'decrypt',
-        'Erro de sessão/criptografia ao ler mensagem do WhatsApp.',
-        combined,
-      );
-      return;
-    }
-
-    if (lower.includes('buffer timeout reached')) {
-      this.recordDiagnostic(
-        'info',
-        'connection',
-        'Sincronização inicial concluída após reconectar.',
-        'Fila de eventos do WhatsApp liberada normalmente',
-      );
-      return;
-    }
-
-    if (
-      lower.includes('timed out waiting for message') ||
-      lower.includes('buffer timeout') ||
-      lower.includes('stream errored') ||
-      lower.includes('connection was lost') ||
-      lower.includes('transaction failed') ||
-      lower.includes('pre-key') ||
-      lower.includes('lid') ||
-      lower.includes('danger:')
-    ) {
-      this.recordDiagnostic(
-        levelNum >= 50 ? 'error' : 'warn',
-        'connection',
-        'Alerta interno na conexão com o WhatsApp.',
-        combined,
-      );
-      return;
-    }
-
-    if (levelNum >= 50) {
-      this.recordDiagnostic(
-        'error',
-        'whatsapp',
-        'Erro interno registrado pelo cliente WhatsApp.',
-        combined,
-      );
-    }
+    const classified = classifyBaileysLogDiagnostic(levelNum, parsed);
+    if (!classified) return;
+    this.recordDiagnostic(
+      classified.level,
+      classified.category,
+      classified.message,
+      classified.detail,
+    );
   }
 
   getQueueStatus(): BotQueueStatus {
@@ -2085,8 +2160,8 @@ class WhatsAppBotManager extends EventEmitter {
         connectTimeoutMs: 25_000,
         defaultQueryTimeoutMs: 25_000,
         keepAliveIntervalMs: 30_000,
-        retryRequestDelayMs: 120,
-        maxMsgRetryCount: 2,
+        retryRequestDelayMs: 250,
+        maxMsgRetryCount: 5,
         emitOwnEvents: false,
         transactionOpts: { maxCommitRetries: 3, delayBetweenTriesMs: 250 },
         syncFullHistory: false,
@@ -2153,12 +2228,19 @@ class WhatsAppBotManager extends EventEmitter {
         if (!errCode) return;
         const msgId = node?.attrs?.id || '';
         const target = node?.attrs?.from || node?.attrs?.to || '';
+        const targetLabel = target
+          ? formatDiagnosticSourceLabel(
+              target,
+              undefined,
+              target.endsWith('@g.us') ? this.groupMetadataCache.get(target)?.meta.subject : undefined,
+            )
+          : '';
         console.warn(`[FigZap] ACK de erro do WhatsApp (error=${errCode}, msgId=${msgId}, chat=${target}).`);
         this.recordDiagnostic(
           'error',
           'whatsapp',
           `WhatsApp retornou erro de entrega (código ${errCode}).`,
-          target ? `Destino: ${target}` : `ID: ${msgId}`,
+          targetLabel ? `Destino: ${targetLabel}` : `ID: ${msgId}`,
         );
       };
       wsEmitter?.on?.('frame', markAlive);
@@ -2474,19 +2556,45 @@ class WhatsAppBotManager extends EventEmitter {
             const stubParams = Array.isArray(msg.messageStubParameters)
               ? msg.messageStubParameters.join(' | ')
               : '';
+            const lowerStub = stubParams.toLowerCase();
+            const isMissingSessionSync =
+              lowerStub.includes('no session found to decrypt message') ||
+              lowerStub.includes('no session record') ||
+              lowerStub.includes('no matching sessions') ||
+              lowerStub.includes('message absent from node');
+
             const senderJid = msg.key?.remoteJid || 'desconhecido';
+            const participantJid = msg.key?.participantAlt || msg.key?.participant || msg.participant;
+            const cachedSubject = senderJid.endsWith('@g.us')
+              ? this.groupMetadataCache.get(senderJid)?.meta.subject
+              : undefined;
+            if (senderJid.endsWith('@g.us') && !cachedSubject) {
+              void this.getOrFetchGroupMetadata(sock, senderJid);
+            }
+            const sourceLabel = formatDiagnosticSourceLabel(senderJid, participantJid, cachedSubject);
+
             console.warn(
               `[FigZap] Mensagem recebida sem descriptografia (CIPHERTEXT) de ${senderJid} (${stubParams || 'sem detalhe'}).`,
             );
             this.recordDiagnostic(
-              'warn',
+              isMissingSessionSync && this.consecutiveCiphertextErrors <= 2 ? 'info' : 'warn',
               'decrypt',
-              `Mensagem não pôde ser descriptografada de ${formatPhoneFromJid(senderJid) || senderJid}.`,
+              isMissingSessionSync
+                ? `Sincronizando chave de criptografia em ${sourceLabel} (reenvio automático solicitado).`
+                : `Mensagem não pôde ser descriptografada de ${sourceLabel}.`,
               stubParams ? `CIPHERTEXT: ${stubParams}` : 'Chave/sessão Signal dessincronizada',
             );
+
+            // Give Baileys' automatic retry receipt + 3s placeholderResend window time to recover
+            // group sender keys before forcefully tearing down and restarting the socket.
+            const elapsedSinceFirstMs = nowCipher - this.firstCiphertextErrorAt;
+            const shouldForceRecovery = isMissingSessionSync
+              ? this.consecutiveCiphertextErrors >= 12 && elapsedSinceFirstMs >= 25_000
+              : this.consecutiveCiphertextErrors >= 6 && elapsedSinceFirstMs >= 12_000;
+
             if (
-              this.consecutiveCiphertextErrors >= 5 &&
-              nowCipher - this.firstCiphertextErrorAt <= 90_000 &&
+              shouldForceRecovery &&
+              elapsedSinceFirstMs <= 90_000 &&
               !this.isIntentionalClose
             ) {
               this.consecutiveCiphertextErrors = 0;
@@ -2495,7 +2603,7 @@ class WhatsAppBotManager extends EventEmitter {
                 'error',
                 'decrypt',
                 'Muitas falhas seguidas de descriptografia — reiniciando conexão para ressincronizar chaves.',
-                '5+ mensagens CIPHERTEXT em 90s',
+                'Falhas persistentes de chave após tentativas de reenvio',
               );
               this.recoverDeadSocket(sock, true);
               return;
