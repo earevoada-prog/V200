@@ -21,8 +21,20 @@ const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const BOT_USER_AGENT = 'TelegramBot (like TwitterBot)';
 const MAX_SOCIAL_DOWNLOAD_BYTES = 60 * 1024 * 1024;
-const KEEP_ALIVE_HTTP_AGENT = new http.Agent({ keepAlive: false, maxSockets: 16, family: 4 });
-const KEEP_ALIVE_HTTPS_AGENT = new https.Agent({ keepAlive: false, maxSockets: 16, family: 4 });
+const KEEP_ALIVE_HTTP_AGENT = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15_000,
+  maxSockets: 16,
+  maxFreeSockets: 6,
+  family: 4,
+});
+const KEEP_ALIVE_HTTPS_AGENT = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15_000,
+  maxSockets: 16,
+  maxFreeSockets: 6,
+  family: 4,
+});
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));

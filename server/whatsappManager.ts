@@ -7,6 +7,7 @@ import makeWASocket, {
   downloadMediaMessage,
   encodeBase64EncodedStringForUpload,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   generateWAMessageFromContent,
   getBinaryNodeChild,
   getBinaryNodeChildren,
@@ -139,11 +140,19 @@ const baileysLogStream = {
 };
 
 const logger = pino({ level: 'warn' }, baileysLogStream);
-const WA_UPLOAD_HTTPS_AGENT = new https.Agent({ keepAlive: false, maxSockets: 16, family: 4 });
+const WA_UPLOAD_HTTPS_AGENT = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15_000,
+  maxSockets: 24,
+  maxFreeSockets: 8,
+  family: 4,
+});
 const WA_WS_HTTPS_AGENT = new https.Agent({ keepAlive: false, family: 4 });
 const WA_SOCKET_HTTPS_AGENT = new https.Agent({
-  keepAlive: false,
+  keepAlive: true,
+  keepAliveMsecs: 15_000,
   maxSockets: 24,
+  maxFreeSockets: 8,
   family: 4,
 });
 const IS_LOW_RESOURCE =
@@ -152,7 +161,7 @@ const IS_LOW_RESOURCE =
   os.cpus().length <= 1;
 const MAX_QUEUE_SIZE = IS_LOW_RESOURCE ? 20 : 30;
 const MAX_PER_USER_QUEUE = 4;
-const MAX_CONCURRENT_WORKERS = IS_LOW_RESOURCE ? 2 : 4;
+const MAX_CONCURRENT_WORKERS = IS_LOW_RESOURCE ? 4 : 6;
 const MEDIA_DOWNLOAD_TIMEOUT_MS = 15_000;
 const WORKER_JOB_TIMEOUT_MS = 180_000;
 const SEND_MESSAGE_TIMEOUT_MS = 75_000;
@@ -931,8 +940,8 @@ class WhatsAppBotManager extends EventEmitter {
   private recentDiagnosticKeys = new Map<string, number>();
   private pendingWelcomeBatches = new Map<string, PendingWelcomeBatch>();
   private recentWelcomedParticipants = new Map<string, number>();
-  private readonly signalKeyCache = new MemoryTtlCache(30 * 60 * 1000, 2500);
-  private readonly userDevicesCache = new MemoryTtlCache(30 * 60 * 1000, 2500);
+  private readonly signalKeyCache = new MemoryTtlCache(30 * 60 * 1000, 10_000);
+  private readonly userDevicesCache = new MemoryTtlCache(30 * 60 * 1000, 10_000);
   private lastAuthSyncEmittedAt = 0;
   private emitUpdateTimer: NodeJS.Timeout | null = null;
   private lastEmittedStatus: ConnectionStatus | null = null;
@@ -2041,16 +2050,34 @@ class WhatsAppBotManager extends EventEmitter {
       return this.cachedBaileysVersion.version;
     }
     try {
-      const { version } = await withTimeout(
+      const waWeb = await withTimeout(
+        fetchLatestWaWebVersion({ signal: AbortSignal.timeout(3000) }),
+        3200,
+        'wa web version fetch timeout',
+      );
+      if (waWeb.isLatest && Array.isArray(waWeb.version) && waWeb.version.length === 3) {
+        const version: [number, number, number] = [waWeb.version[0], waWeb.version[1], waWeb.version[2]];
+        this.cachedBaileysVersion = { version, fetchedAt: now };
+        return version;
+      }
+    } catch {
+      // Fall back to Baileys upstream check below
+    }
+    try {
+      const latest = await withTimeout(
         fetchLatestBaileysVersion({ signal: AbortSignal.timeout(2000) }),
         2200,
         'version fetch timeout',
       );
-      this.cachedBaileysVersion = { version, fetchedAt: now };
-      return version;
+      if (latest.isLatest && Array.isArray(latest.version) && latest.version.length === 3) {
+        const version: [number, number, number] = [latest.version[0], latest.version[1], latest.version[2]];
+        this.cachedBaileysVersion = { version, fetchedAt: now };
+        return version;
+      }
     } catch {
-      return this.cachedBaileysVersion?.version ?? [2, 3000, 1056491763];
+      // Fall back to latest known WA Web revision
     }
+    return this.cachedBaileysVersion?.version ?? [2, 3000, 1057620564];
   }
 
   private startSocket(options: {
@@ -4421,7 +4448,6 @@ class WhatsAppBotManager extends EventEmitter {
     installSoundStickerProtoPatch();
 
     const seconds = Math.max(1, Math.round(durationSec || 3));
-    await this.getMediaConnSafe(sock, false).catch(() => undefined);
 
     // 1) Upload Sticker WebP (512x512 animated) and OGG Opus audio (ptt unset!) in parallel, plus waveform
     const [visual, preparedAudio, waveform] = await withTimeout(

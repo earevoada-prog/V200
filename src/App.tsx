@@ -473,6 +473,8 @@ export default function App() {
     let active = true;
     let restoreRetryTimer: ReturnType<typeof setTimeout> | null = null;
     let latestSnapshot: BotStateSnapshot | null = null;
+    let metricsRestoreDone = false;
+    let cachedLocalMetrics = readLocalMetricsBackup();
 
     const maybeAutoRestore = async (snapshot: BotStateSnapshot) => {
       latestSnapshot = snapshot;
@@ -526,18 +528,24 @@ export default function App() {
     };
 
     const maybeAutoRestoreMetrics = async (snapshot: BotStateSnapshot) => {
-      if (!active || !snapshot || !snapshot.config) return;
+      if (!active || !snapshot || !snapshot.config || metricsRestoreDone) return;
       const cached = await readSavedMetricsAsync();
-      if (!active || !cached) return;
+      if (!active || !cached) {
+        metricsRestoreDone = true;
+        return;
+      }
 
       if (snapshot.lastClearedAt && (!cached.savedAt || cached.savedAt <= snapshot.lastClearedAt)) {
         await clearSavedMetricsAsync();
+        cachedLocalMetrics = null;
+        metricsRestoreDone = true;
         return;
       }
 
       const serverScore = getMetricsScore(snapshot.stats, snapshot.logs);
       const cachedScore = getMetricsScore(cached.stats, cached.logs);
       if (cachedScore === 0 || serverScore >= cachedScore) {
+        metricsRestoreDone = true;
         return;
       }
 
@@ -566,7 +574,9 @@ export default function App() {
         };
         if (result.cleared) {
           await clearSavedMetricsAsync();
+          cachedLocalMetrics = null;
         }
+        metricsRestoreDone = true;
         if (active && result.state) {
           setBotState(result.state);
         }
@@ -581,8 +591,11 @@ export default function App() {
       if (!active || !data || !data.config) return;
       serverStateSyncedRef.current = true;
 
-      const localMetrics = readLocalMetricsBackup();
       const serverScore = getMetricsScore(data.stats, data.logs);
+      if (!metricsRestoreDone) {
+        cachedLocalMetrics = readLocalMetricsBackup();
+      }
+      const localMetrics = cachedLocalMetrics;
       const localScore = localMetrics ? getMetricsScore(localMetrics.stats, localMetrics.logs) : 0;
       const clearedByServer = Boolean(
         data.lastClearedAt && (!localMetrics?.savedAt || localMetrics.savedAt <= data.lastClearedAt),
@@ -596,6 +609,9 @@ export default function App() {
           logs: localMetrics.logs,
         });
       } else {
+        if (serverScore >= localScore) {
+          cachedLocalMetrics = null;
+        }
         setBotState(data);
       }
 
@@ -786,7 +802,7 @@ export default function App() {
     const handlePageHide = () => syncBackup(true);
 
     syncBackup(false);
-    const refreshTimer = setInterval(() => syncBackup(true), 3 * 60 * 1000);
+    const refreshTimer = setInterval(() => syncBackup(false), 5 * 60 * 1000);
     document.addEventListener('visibilitychange', handleVisibilityOrHide);
     window.addEventListener('pagehide', handlePageHide);
 
