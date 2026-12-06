@@ -17,6 +17,7 @@ import makeWASocket, {
   type GroupMetadata,
   type MediaConnInfo,
   type MediaType,
+  type PossiblyExtendedCacheStore,
   type WAMediaUploadFunction,
   proto,
   type WAMessage,
@@ -654,6 +655,71 @@ export function deduplicateWelcomeParticipants(
   return mergeWelcomeBatchParticipants([], enriched);
 }
 
+class MemoryTtlCache implements PossiblyExtendedCacheStore {
+  private readonly store = new Map<string, { value: unknown; expiresAt: number }>();
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+
+  constructor(ttlMs: number, maxEntries = 2500) {
+    this.ttlMs = ttlMs;
+    this.maxEntries = maxEntries;
+  }
+
+  get<T>(key: string): T | undefined {
+    const entry = this.store.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= Date.now()) {
+      this.store.delete(key);
+      return undefined;
+    }
+    return entry.value as T;
+  }
+
+  set<T>(key: string, value: T): boolean {
+    if (this.store.has(key)) {
+      this.store.delete(key);
+    } else if (this.store.size >= this.maxEntries) {
+      const oldestKey = this.store.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.store.delete(oldestKey);
+      }
+    }
+    this.store.set(key, { value, expiresAt: Date.now() + this.ttlMs });
+    return true;
+  }
+
+  del(key: string): number {
+    return this.store.delete(key) ? 1 : 0;
+  }
+
+  flushAll(): void {
+    this.store.clear();
+  }
+
+  async mget<T>(keys: string[]): Promise<Record<string, T | undefined>> {
+    const out: Record<string, T | undefined> = {};
+    for (const key of keys) {
+      out[key] = this.get<T>(key);
+    }
+    return out;
+  }
+
+  mset<T>(entries: { key: string; value: T }[]): boolean {
+    for (const entry of entries) {
+      this.set(entry.key, entry.value);
+    }
+    return true;
+  }
+
+  mdel(keys: string[]): number {
+    let deleted = 0;
+    for (const key of keys) {
+      if (this.store.delete(key)) deleted += 1;
+    }
+    return deleted;
+  }
+}
+
 class WhatsAppBotManager extends EventEmitter {
   private sock: WASocket | null = null;
   private status: ConnectionStatus = 'disconnected';
@@ -713,6 +779,8 @@ class WhatsAppBotManager extends EventEmitter {
   private recentDiagnosticKeys = new Map<string, number>();
   private pendingWelcomeBatches = new Map<string, PendingWelcomeBatch>();
   private recentWelcomedParticipants = new Map<string, number>();
+  private readonly signalKeyCache = new MemoryTtlCache(30 * 60 * 1000, 2500);
+  private readonly userDevicesCache = new MemoryTtlCache(30 * 60 * 1000, 2500);
   private lastAuthSyncEmittedAt = 0;
   private emitUpdateTimer: NodeJS.Timeout | null = null;
   private lastEmittedStatus: ConnectionStatus | null = null;
@@ -1190,6 +1258,29 @@ class WhatsAppBotManager extends EventEmitter {
     return fetchPromise;
   }
 
+  private async warmUpParticipatingGroups(sock: WASocket, expectedGen: number): Promise<void> {
+    if (expectedGen !== this.generation || this.sock !== sock || this.isIntentionalClose) return;
+    try {
+      const allGroups = await withTimeout(
+        sock.groupFetchAllParticipating(),
+        12_000,
+        'groupFetchAllParticipating timeout',
+      );
+      if (!allGroups || expectedGen !== this.generation || this.sock !== sock) return;
+      const now = Date.now();
+      for (const [jid, meta] of Object.entries(allGroups)) {
+        if (!jid || !meta) continue;
+        this.groupMetadataCache.set(jid, { meta, fetchedAt: now });
+        if (this.groupMetadataCache.size > 100) {
+          const oldestKey = this.groupMetadataCache.keys().next().value;
+          if (oldestKey) this.groupMetadataCache.delete(oldestKey);
+        }
+      }
+    } catch {
+      // Non-critical warmup; on-demand groupMetadata fallback remains active
+    }
+  }
+
   private clearReconnectTimer(): void {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -1332,6 +1423,9 @@ class WhatsAppBotManager extends EventEmitter {
 
   private wipeAuthDir(): void {
     this.cachedAuthBundle = null;
+    this.signalKeyCache.flushAll();
+    this.userDevicesCache.flushAll();
+    this.groupMetadataCache.clear();
     try {
       if (fs.existsSync(AUTH_DIR)) {
         fs.rmSync(AUTH_DIR, { recursive: true, force: true });
@@ -1934,16 +2028,17 @@ class WhatsAppBotManager extends EventEmitter {
         fetchAgent: WA_SOCKET_HTTPS_AGENT,
         auth: {
           creds: state.creds,
-          keys: makeCacheableSignalKeyStore(state.keys, logger),
+          keys: makeCacheableSignalKeyStore(state.keys, logger, this.signalKeyCache),
         },
+        userDevicesCache: this.userDevicesCache,
         markOnlineOnConnect: true,
         connectTimeoutMs: 25_000,
         defaultQueryTimeoutMs: 25_000,
         keepAliveIntervalMs: 30_000,
-        retryRequestDelayMs: 500,
-        maxMsgRetryCount: 3,
+        retryRequestDelayMs: 120,
+        maxMsgRetryCount: 2,
         emitOwnEvents: false,
-        transactionOpts: { maxCommitRetries: 5, delayBetweenTriesMs: 500 },
+        transactionOpts: { maxCommitRetries: 3, delayBetweenTriesMs: 250 },
         syncFullHistory: false,
         shouldSyncHistoryMessage: ({ syncType }) => shouldSyncFigZapHistoryMessage(syncType),
         enableAutoSessionRecreation: true,
@@ -2113,8 +2208,9 @@ class WhatsAppBotManager extends EventEmitter {
           this.startHealthWatchdog(sock, myGen);
           this.emitUpdate();
           this.drainWaitingQueue(sock, myGen);
-          // Pre-warm media_conn so the very first sticker upload starts without an extra IQ round-trip
+          // Pre-warm media_conn & participating groups so the very first group command starts immediately
           void this.getMediaConnSafe(sock, false).catch(() => undefined);
+          void this.warmUpParticipatingGroups(sock, myGen);
           // Flush latest auth creds to disk before notifying UI backup sync
           void this.queueSaveCreds(myGen, () => saveCreds()).then(() => {
             if (myGen === this.generation && !this.isIntentionalClose && this.status === 'connected') {
