@@ -528,6 +528,131 @@ const SENT_MESSAGE_TTL_MS = 10 * 60 * 1000;
 const AUTH_BUNDLE_CACHE_TTL_MS = 90_000;
 const AUTH_SYNC_THROTTLE_MS = 300_000;
 const MAX_BACKUP_PREKEYS = 80;
+const WELCOME_BATCH_DEBOUNCE_MS = 4_500;
+const WELCOME_BATCH_MAX_WAIT_MS = 15_000;
+const WELCOME_RECENT_DEDUPE_MS = 120_000;
+
+export type RawGroupParticipant =
+  | string
+  | {
+      id?: string;
+      phoneNumber?: string;
+      lid?: string;
+    };
+
+export interface NormalizedWelcomeParticipant {
+  mentionJid: string;
+  identityKeys: string[];
+}
+
+interface PendingWelcomeBatch {
+  sock: WASocket;
+  expectedGen: number;
+  participants: NormalizedWelcomeParticipant[];
+  firstAddedAt: number;
+  timer: NodeJS.Timeout | null;
+}
+
+function safeNormalizeJid(jid?: string | null): string | null {
+  if (!jid || typeof jid !== 'string') return null;
+  const trimmed = jid.trim();
+  if (!trimmed) return null;
+  try {
+    return jidNormalizedUser(trimmed) || trimmed;
+  } catch {
+    return trimmed;
+  }
+}
+
+export function extractParticipantIdentities(
+  raw: RawGroupParticipant,
+): NormalizedWelcomeParticipant | null {
+  const rawId = typeof raw === 'string' ? raw : raw?.id;
+  const rawPn = typeof raw === 'string' ? undefined : raw?.phoneNumber;
+  const rawLid = typeof raw === 'string' ? undefined : raw?.lid;
+
+  const primaryJid = safeNormalizeJid(rawId);
+  const pnJid = safeNormalizeJid(rawPn);
+  const lidJid = safeNormalizeJid(rawLid);
+
+  const mentionJid = primaryJid || pnJid || lidJid;
+  if (!mentionJid) return null;
+
+  const identityKeys = Array.from(
+    new Set([primaryJid, pnJid, lidJid].filter((v): v is string => Boolean(v))),
+  );
+  return { mentionJid, identityKeys };
+}
+
+export function mergeWelcomeBatchParticipants(
+  existing: NormalizedWelcomeParticipant[],
+  incoming: NormalizedWelcomeParticipant[],
+): NormalizedWelcomeParticipant[] {
+  const result = existing.map((entry) => ({
+    mentionJid: entry.mentionJid,
+    identityKeys: [...entry.identityKeys],
+  }));
+
+  for (const candidate of incoming) {
+    const matchIndex = result.findIndex((item) =>
+      candidate.identityKeys.some((key) => item.identityKeys.includes(key)),
+    );
+    if (matchIndex >= 0) {
+      const target = result[matchIndex];
+      target.identityKeys = Array.from(
+        new Set([...target.identityKeys, ...candidate.identityKeys]),
+      );
+    } else {
+      result.push({
+        mentionJid: candidate.mentionJid,
+        identityKeys: [...candidate.identityKeys],
+      });
+    }
+  }
+
+  return result;
+}
+
+export function deduplicateWelcomeParticipants(
+  participants: NormalizedWelcomeParticipant[],
+  metaParticipants?: Array<{ id?: string; phoneNumber?: string; lid?: string }>,
+  ownIdentityKeys?: Set<string>,
+): NormalizedWelcomeParticipant[] {
+  const aliasMap = new Map<string, string[]>();
+  if (Array.isArray(metaParticipants)) {
+    for (const member of metaParticipants) {
+      const normalized = extractParticipantIdentities(member);
+      if (!normalized) continue;
+      for (const key of normalized.identityKeys) {
+        const prev = aliasMap.get(key) || [];
+        aliasMap.set(key, Array.from(new Set([...prev, ...normalized.identityKeys])));
+      }
+    }
+  }
+
+  const enriched: NormalizedWelcomeParticipant[] = [];
+  for (const item of participants) {
+    const expanded = new Set(item.identityKeys);
+    for (const key of item.identityKeys) {
+      const aliases = aliasMap.get(key);
+      if (aliases) {
+        for (const alias of aliases) {
+          expanded.add(alias);
+        }
+      }
+    }
+    const expandedKeys = Array.from(expanded);
+    if (ownIdentityKeys && expandedKeys.some((k) => ownIdentityKeys.has(k))) {
+      continue;
+    }
+    enriched.push({
+      mentionJid: item.mentionJid,
+      identityKeys: expandedKeys,
+    });
+  }
+
+  return mergeWelcomeBatchParticipants([], enriched);
+}
 
 class WhatsAppBotManager extends EventEmitter {
   private sock: WASocket | null = null;
@@ -586,6 +711,8 @@ class WhatsAppBotManager extends EventEmitter {
   private firstCiphertextErrorAt = 0;
   private diagnostics: BotDiagnosticEvent[] = [];
   private recentDiagnosticKeys = new Map<string, number>();
+  private pendingWelcomeBatches = new Map<string, PendingWelcomeBatch>();
+  private recentWelcomedParticipants = new Map<string, number>();
   private lastAuthSyncEmittedAt = 0;
   private emitUpdateTimer: NodeJS.Timeout | null = null;
   private lastEmittedStatus: ConnectionStatus | null = null;
@@ -1581,6 +1708,7 @@ class WhatsAppBotManager extends EventEmitter {
     this.clearConnectingTimer();
     this.clearConnectionStableTimer();
     this.clearAuthSyncTimer();
+    this.clearPendingWelcomeBatches();
     this.stopHealthWatchdog();
     this.isIntentionalClose = true;
     this.pauseAutoRestore = true;
@@ -1639,6 +1767,7 @@ class WhatsAppBotManager extends EventEmitter {
     this.clearConnectingTimer();
     this.clearConnectionStableTimer();
     this.clearAuthSyncTimer();
+    this.clearPendingWelcomeBatches();
     this.stopHealthWatchdog();
     this.isIntentionalClose = true;
     if (bumpGeneration) {
@@ -2248,15 +2377,14 @@ class WhatsAppBotManager extends EventEmitter {
         }
       });
 
-      sock.ev.on('group-participants.update', async (event) => {
+      sock.ev.on('group-participants.update', (event) => {
         if (myGen !== this.generation) return;
         this.lastSocketActivityAt = Date.now();
         this.groupMetadataCache.delete(event.id);
-        if (event.action !== 'add') return;
-        try {
-          await this.handleGroupMemberJoin(sock, event.id, event.participants);
-        } catch (err) {
-          console.error('[FigZap] Erro inesperado ao enviar boas-vindas:', err);
+        if (event.action === 'add') {
+          this.enqueueGroupMemberJoin(sock, myGen, event.id, event.participants);
+        } else if (event.action === 'remove') {
+          this.removePendingWelcomeParticipants(event.id, event.participants);
         }
       });
     } catch (err) {
@@ -2348,23 +2476,185 @@ class WhatsAppBotManager extends EventEmitter {
     return false;
   }
 
-  private async handleGroupMemberJoin(
-    sock: WASocket,
+  private clearPendingWelcomeBatches(): void {
+    for (const batch of this.pendingWelcomeBatches.values()) {
+      if (batch.timer) {
+        clearTimeout(batch.timer);
+        batch.timer = null;
+      }
+    }
+    this.pendingWelcomeBatches.clear();
+  }
+
+  private getOwnIdentityKeys(sock: WASocket): Set<string> {
+    const keys = new Set<string>();
+    const ownId = safeNormalizeJid(sock.user?.id);
+    const ownLid = safeNormalizeJid((sock.user as { lid?: string } | undefined)?.lid);
+    if (ownId) keys.add(ownId);
+    if (ownLid) keys.add(ownLid);
+    return keys;
+  }
+
+  private pruneRecentWelcomedParticipants(now = Date.now()): void {
+    if (this.recentWelcomedParticipants.size === 0) return;
+    for (const [key, ts] of this.recentWelcomedParticipants.entries()) {
+      if (now - ts >= WELCOME_RECENT_DEDUPE_MS || this.recentWelcomedParticipants.size > 2000) {
+        this.recentWelcomedParticipants.delete(key);
+      } else {
+        break;
+      }
+    }
+  }
+
+  private isParticipantRecentlyWelcomed(
     groupJid: string,
-    rawParticipants: Array<string | { id: string }>,
-  ): Promise<void> {
+    identityKeys: string[],
+    now = Date.now(),
+  ): boolean {
+    for (const key of identityKeys) {
+      const seenAt = this.recentWelcomedParticipants.get(`${groupJid}:${key}`);
+      if (seenAt !== undefined && now - seenAt < WELCOME_RECENT_DEDUPE_MS) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private markParticipantsWelcomed(
+    groupJid: string,
+    participants: NormalizedWelcomeParticipant[],
+    now = Date.now(),
+  ): void {
+    this.pruneRecentWelcomedParticipants(now);
+    for (const participant of participants) {
+      for (const key of participant.identityKeys) {
+        this.recentWelcomedParticipants.set(`${groupJid}:${key}`, now);
+      }
+    }
+  }
+
+  private removePendingWelcomeParticipants(
+    groupJid: string,
+    rawParticipants: RawGroupParticipant[],
+  ): void {
+    const batch = this.pendingWelcomeBatches.get(groupJid);
+    if (!batch || !Array.isArray(rawParticipants) || rawParticipants.length === 0) return;
+
+    const removedKeys = new Set<string>();
+    for (const raw of rawParticipants) {
+      const normalized = extractParticipantIdentities(raw);
+      if (!normalized) continue;
+      for (const key of normalized.identityKeys) {
+        removedKeys.add(key);
+      }
+    }
+    if (removedKeys.size === 0) return;
+
+    batch.participants = batch.participants.filter(
+      (entry) => !entry.identityKeys.some((key) => removedKeys.has(key)),
+    );
+
+    if (batch.participants.length === 0) {
+      if (batch.timer) {
+        clearTimeout(batch.timer);
+        batch.timer = null;
+      }
+      this.pendingWelcomeBatches.delete(groupJid);
+    }
+  }
+
+  private enqueueGroupMemberJoin(
+    sock: WASocket,
+    expectedGen: number,
+    groupJid: string,
+    rawParticipants: RawGroupParticipant[],
+  ): void {
+    const config = configStore.getConfig();
+    if (!config.welcomeEnabled || config.botPaused) return;
+    if (!Array.isArray(rawParticipants) || rawParticipants.length === 0) return;
+
+    const ownKeys = this.getOwnIdentityKeys(sock);
+    const now = Date.now();
+    this.pruneRecentWelcomedParticipants(now);
+
+    const freshParticipants: NormalizedWelcomeParticipant[] = [];
+    for (const raw of rawParticipants) {
+      const normalized = extractParticipantIdentities(raw);
+      if (!normalized) continue;
+      if (normalized.identityKeys.some((key) => ownKeys.has(key))) continue;
+      if (this.isParticipantRecentlyWelcomed(groupJid, normalized.identityKeys, now)) continue;
+      freshParticipants.push(normalized);
+    }
+
+    if (freshParticipants.length === 0) return;
+
+    const existingBatch = this.pendingWelcomeBatches.get(groupJid);
+    if (existingBatch && existingBatch.expectedGen === expectedGen && existingBatch.sock === sock) {
+      existingBatch.participants = mergeWelcomeBatchParticipants(
+        existingBatch.participants,
+        freshParticipants,
+      );
+      if (existingBatch.timer) {
+        clearTimeout(existingBatch.timer);
+        existingBatch.timer = null;
+      }
+      const elapsed = now - existingBatch.firstAddedAt;
+      const remainingMax = Math.max(0, WELCOME_BATCH_MAX_WAIT_MS - elapsed);
+      const delayMs = Math.min(WELCOME_BATCH_DEBOUNCE_MS, remainingMax);
+      existingBatch.timer = setTimeout(() => {
+        void this.flushGroupWelcomeBatch(groupJid).catch((err) => {
+          console.error('[FigZap] Erro inesperado ao enviar boas-vindas:', err);
+        });
+      }, delayMs);
+      existingBatch.timer.unref?.();
+      return;
+    }
+
+    if (existingBatch?.timer) {
+      clearTimeout(existingBatch.timer);
+    }
+
+    const dedupedInitial = mergeWelcomeBatchParticipants([], freshParticipants);
+    const newBatch: PendingWelcomeBatch = {
+      sock,
+      expectedGen,
+      participants: dedupedInitial,
+      firstAddedAt: now,
+      timer: setTimeout(() => {
+        void this.flushGroupWelcomeBatch(groupJid).catch((err) => {
+          console.error('[FigZap] Erro inesperado ao enviar boas-vindas:', err);
+        });
+      }, WELCOME_BATCH_DEBOUNCE_MS),
+    };
+    newBatch.timer?.unref?.();
+    this.pendingWelcomeBatches.set(groupJid, newBatch);
+  }
+
+  private async flushGroupWelcomeBatch(groupJid: string): Promise<void> {
+    const batch = this.pendingWelcomeBatches.get(groupJid);
+    if (!batch) return;
+    if (batch.timer) {
+      clearTimeout(batch.timer);
+      batch.timer = null;
+    }
+    this.pendingWelcomeBatches.delete(groupJid);
+
+    const { sock, expectedGen, participants } = batch;
+    if (
+      expectedGen !== this.generation ||
+      this.sock !== sock ||
+      this.status !== 'connected' ||
+      this.isIntentionalClose ||
+      participants.length === 0
+    ) {
+      return;
+    }
+
     const config = configStore.getConfig();
     if (!config.welcomeEnabled || config.botPaused) return;
 
-    const ownId = sock.user?.id ? jidNormalizedUser(sock.user.id) : null;
-    const participantJids = rawParticipants
-      .map((p) => (typeof p === 'string' ? p : p.id))
-      .filter((jid): jid is string => Boolean(jid))
-      .filter((jid) => !ownId || jidNormalizedUser(jid) !== ownId);
-
-    if (participantJids.length === 0) return;
-
     let groupSubject = 'nosso grupo';
+    let metaParticipants: GroupMetadata['participants'] | undefined;
     try {
       const meta = await withTimeout(sock.groupMetadata(groupJid), 10_000, 'groupMetadata timeout');
       if (meta) {
@@ -2376,13 +2666,37 @@ class WhatsAppBotManager extends EventEmitter {
         if (meta.subject) {
           groupSubject = meta.subject;
         }
+        metaParticipants = meta.participants;
       }
     } catch {
       // fallback to default group label
     }
 
+    if (
+      expectedGen !== this.generation ||
+      this.sock !== sock ||
+      this.status !== 'connected' ||
+      this.isIntentionalClose
+    ) {
+      return;
+    }
+
+    const now = Date.now();
+    this.pruneRecentWelcomedParticipants(now);
+    const ownKeys = this.getOwnIdentityKeys(sock);
+    const mergedParticipants = deduplicateWelcomeParticipants(
+      participants,
+      metaParticipants,
+      ownKeys,
+    ).filter((entry) => !this.isParticipantRecentlyWelcomed(groupJid, entry.identityKeys, now));
+
+    if (mergedParticipants.length === 0) return;
+
+    this.markParticipantsWelcomed(groupJid, mergedParticipants, now);
+
+    const mentionJids = mergedParticipants.map((entry) => entry.mentionJid);
     const p = config.prefix || '!';
-    const mentionsText = participantJids
+    const mentionsText = mentionJids
       .map((jid) => `@${jid.split('@')[0].split(':')[0]}`)
       .join(', ');
 
@@ -2398,7 +2712,7 @@ class WhatsAppBotManager extends EventEmitter {
       const sent = await withTimeout(
         sock.sendMessage(groupJid, {
           text: body,
-          mentions: participantJids,
+          mentions: mentionJids,
         }),
         SEND_MESSAGE_TIMEOUT_MS,
         'welcome send timeout',
@@ -2411,7 +2725,8 @@ class WhatsAppBotManager extends EventEmitter {
         source: 'whatsapp',
         platform: 'whatsapp',
         sender: groupSubject,
-        command: 'Boas-vindas',
+        command:
+          mentionJids.length > 1 ? `Boas-vindas (${mentionJids.length})` : 'Boas-vindas',
         mediaType: 'image',
         durationSec: 0,
         hasAudio: false,

@@ -223,7 +223,7 @@ export function WelcomeSettings({ config, onSaveConfig }: WelcomeSettingsProps) 
           <div className="border-t border-slate-200 pt-4 text-xs text-slate-600 space-y-1">
             <p className="font-medium text-slate-800">Como funciona na prática:</p>
             <p>
-              Quando qualquer participante é adicionado ou entra via link de convite, o bot identifica a entrada em tempo real, busca o nome do grupo e envia esta mensagem marcando a pessoa com @.
+              Quando pessoas entram ou são aceitas no grupo, o bot aguarda alguns segundos caso cheguem várias juntas e marca todas em uma única mensagem com @, sem repetir quem já foi marcado.
             </p>
           </div>
         </section>
